@@ -280,7 +280,7 @@ async fn serve_connection(
     tokio::pin!(connection);
     tokio::select! {
         biased;
-        _ = stopped.wait_for(|stop| *stop) => {
+        () = async { let _ = stopped.wait_for(|stop| *stop).await; } => {
             connection.as_mut().graceful_shutdown();
             let _ = connection.await;
         }
