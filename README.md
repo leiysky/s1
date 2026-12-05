@@ -209,3 +209,7 @@ A switch starts fresh request-rate queues. The existing
 counters include profile waits and stream pacing. Take counter differences
 between phases after draining earlier requests. The management and statistics
 endpoints bypass shaping.
+
+Statistics also retain the parameter set and number of object requests started
+under each previous version in `previous_profiles`. These counts cover the
+entire server regardless of the statistics prefix or attempt filter.

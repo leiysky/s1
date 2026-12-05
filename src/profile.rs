@@ -42,6 +42,7 @@ impl std::str::FromStr for StorageProfile {
 #[derive(serde::Serialize)]
 pub(super) struct Epoch {
     profile: StorageProfile,
+    pub(super) requests_started: std::sync::atomic::AtomicU64,
     pub(super) seed: u64,
     pub(super) version: u64,
     latency_us_min_p50_p95_p99_max: [u64; 5],
@@ -68,6 +69,7 @@ impl Epoch {
         };
         Self {
             profile,
+            requests_started: Default::default(),
             seed,
             version,
             latency_us_min_p50_p95_p99_max: latency,
@@ -101,22 +103,29 @@ impl Epoch {
         if quota == 0 {
             return Duration::ZERO;
         }
+        self.admission(key, write, quota, Instant::now()) + self.latency(connection, ordinal)
+    }
+
+    fn latency(&self, connection: u64, ordinal: u64) -> Duration {
         let draw = self.sample(connection, ordinal) % 10_000;
         let bounds = [0, 5000, 9500, 9900, 10000];
         let i = bounds.partition_point(|&bound| bound <= draw) - 1;
         let times = self.latency_us_min_p50_p95_p99_max;
         let latency =
             times[i] + (times[i + 1] - times[i]) * (draw - bounds[i]) / (bounds[i + 1] - bounds[i]);
+        Duration::from_micros(latency)
+    }
+
+    fn admission(&self, key: &str, write: bool, quota: u64, now: Instant) -> Duration {
         let prefix = key.split_once('/').map_or("", |(prefix, _)| prefix);
         let mut next = self.next.lock().unwrap();
-        let now = Instant::now();
         if next.len() >= 4096 {
             next.retain(|_, deadline| *deadline > now);
         }
         let deadline = next.entry((prefix.to_owned(), write)).or_insert(now);
         let scheduled = (*deadline).max(now);
         *deadline = scheduled + Duration::from_nanos(1_000_000_000_u64.div_ceil(quota));
-        scheduled.duration_since(now) + Duration::from_micros(latency)
+        scheduled.duration_since(now)
     }
 }
 
@@ -124,5 +133,46 @@ pub(super) fn rate(profile: u64, manual: u64) -> u64 {
     match (manual, profile) {
         (0, n) | (n, 0) => n,
         (a, b) => a.min(b),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connection_and_latency_draws_repeat_with_the_seed() {
+        let model = Epoch::new(StorageProfile::S3Standard, 42, 1);
+        let replay = Epoch::new(StorageProfile::S3Standard, 42, 2);
+        let rates: std::collections::HashSet<_> = (0..100).map(|id| model.bandwidth(id)).collect();
+        assert!(rates.len() > 1);
+        assert!(
+            rates
+                .iter()
+                .all(|rate| (50 * 1048576..=100 * 1048576).contains(rate))
+        );
+        let mut draws: Vec<_> = (1..=10000)
+            .map(|n| {
+                let latency = model.latency(7, n);
+                assert_eq!(latency, replay.latency(7, n));
+                latency.as_micros()
+            })
+            .collect();
+        draws.sort_unstable();
+        assert!((95_000..105_000).contains(&draws[5000]));
+        assert!((360_000..450_000).contains(&draws[9900]));
+    }
+
+    #[test]
+    fn prefix_admission_spaces_reads_and_writes_independently() {
+        let model = Epoch::new(StorageProfile::S3Standard, 0, 1);
+        let now = Instant::now();
+        assert!(model.admission("source/a", false, 10, now).is_zero());
+        assert_eq!(
+            model.admission("source/b", false, 10, now),
+            Duration::from_millis(100)
+        );
+        assert!(model.admission("source/a", true, 5, now).is_zero());
+        assert!(model.admission("exchange/a", false, 10, now).is_zero());
     }
 }

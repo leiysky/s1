@@ -223,6 +223,7 @@ pub const MAX_PART_NUMBER: u32 = 10_000;
 
 struct Server {
     profile: std::sync::RwLock<Arc<profile::Epoch>>,
+    previous_profiles: std::sync::Mutex<Vec<serde_json::Value>>,
     next_connection: std::sync::atomic::AtomicU64,
     config: Config,
     stats: Arc<Stats>,
@@ -264,6 +265,7 @@ pub async fn serve_until_with_profile(
         config,
         stats,
         profile: std::sync::RwLock::new(Arc::new(profile::Epoch::new(profile, seed, 1))),
+        previous_profiles: Default::default(),
         next_connection: Default::default(),
         key_locks: std::array::from_fn(|_| std::sync::Mutex::new(())),
     });
@@ -384,6 +386,10 @@ impl Server {
                             .response;
                         }
                     };
+                    self.previous_profiles
+                        .lock()
+                        .unwrap()
+                        .push(serde_json::to_value(current.as_ref()).unwrap());
                     *current = Arc::new(profile::Epoch::new(name, seed, current.version + 1));
                 }
                 _ => {
@@ -398,7 +404,13 @@ impl Server {
             return json_response(serde_json::to_vec(current.as_ref()).unwrap()).response;
         }
         let started = fastant::Instant::now();
-        let epoch = self.profile.read().unwrap().clone();
+        let epoch = {
+            let active = self.profile.read().unwrap();
+            active
+                .requests_started
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Arc::clone(&active)
+        };
         let rate = epoch.bandwidth(connection);
         let key = if query.contains("list-type=2") {
             parse_query(&query).remove("prefix").unwrap_or_default()
@@ -1055,7 +1067,10 @@ impl Server {
             params.get("prefix").map(String::as_str),
             params.get("attempt").map(String::as_str),
         );
-        stats["profile"] = serde_json::to_value(self.profile.read().unwrap().as_ref()).unwrap();
+        let active = self.profile.read().unwrap();
+        stats["profile"] = serde_json::to_value(active.as_ref()).unwrap();
+        stats["previous_profiles"] =
+            serde_json::Value::Array(self.previous_profiles.lock().unwrap().clone());
         json_response(serde_json::to_vec_pretty(&stats).unwrap())
     }
 
