@@ -155,7 +155,22 @@ pub(super) async fn sleep(wait: Duration) -> Duration {
     tokio::time::sleep(wait).await;
     // Native dispatch owns a dedicated connection thread.
     #[cfg(not(feature = "hyper"))]
-    std::thread::sleep(wait);
+    {
+        // Estimate this connection thread's timer overshoot. Keep the estimate
+        // bounded when an unrelated scheduling stall interrupts one request.
+        thread_local! { static OVERSHOOT: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) }; }
+        OVERSHOOT.with(|estimate| {
+            let requested = wait.saturating_sub(estimate.get());
+            if !requested.is_zero() {
+                std::thread::sleep(requested);
+                let late = before
+                    .elapsed()
+                    .saturating_sub(requested)
+                    .min(Duration::from_millis(1));
+                estimate.set((estimate.get() * 3 + late) / 4);
+            }
+        });
+    }
     before.elapsed()
 }
 

@@ -46,10 +46,16 @@ def measure(binary, root, name):
         transfers = []
         for _ in range(20):
             client = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            buffer = memoryview(bytearray(128 * 1024))
             client.request("GET", "/bench/data/file")
             response = client.getresponse()
             start = time.perf_counter()
-            size = len(response.read())
+            size = 0
+            while size < 16 * 1048576:
+                received = response.readinto(buffer)
+                if not received:
+                    break
+                size += received
             elapsed = time.perf_counter() - start
             assert response.status == 200 and size == 16 * 1048576
             rate = 16 / elapsed

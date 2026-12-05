@@ -494,7 +494,18 @@ impl Server {
             // The zero-profile measurement includes the handler's own work.
             // Deduct whichever is larger so that time is counted only once.
             let overhead = std::time::Duration::from_micros(epoch.read_transport_overhead_us);
-            injected = profile::sleep(wait.saturating_sub(processing.max(overhead))).await;
+            let mut target = wait;
+            if let ResBody::File(file) = handled.response.body_mut() {
+                // A small response can pay its entire transfer budget in the
+                // first-byte timer. Two short sleeps otherwise incur two wakeups.
+                if file.remaining <= 16 * 1024 && file.rate != 0 {
+                    target += std::time::Duration::from_secs_f64(
+                        file.remaining as f64 / file.rate as f64,
+                    );
+                    file.rate = 0;
+                }
+            }
+            injected = profile::sleep(target.saturating_sub(processing.max(overhead))).await;
             if let Some(accounting) = &handled.accounted {
                 accounting.add_injected(injected);
             }
