@@ -48,7 +48,7 @@ pub mod page_cache;
 mod profile;
 pub mod snapshot;
 mod stats;
-pub use profile::StorageProfile;
+pub use profile::{Overload, StorageProfile};
 
 type ReqBody = http_body_util::combinators::UnsyncBoxBody<Bytes, std::io::Error>;
 
@@ -259,12 +259,33 @@ pub async fn serve_until_with_profile(
     seed: u64,
     shutdown: impl Future<Output = ()>,
 ) -> std::io::Result<()> {
+    serve_until_with_overload(
+        config,
+        listener,
+        stats,
+        profile,
+        seed,
+        Overload::default(),
+        shutdown,
+    )
+    .await
+}
+
+pub async fn serve_until_with_overload(
+    config: Config,
+    listener: TcpListener,
+    stats: Arc<Stats>,
+    profile: StorageProfile,
+    seed: u64,
+    overload: Overload,
+    shutdown: impl Future<Output = ()>,
+) -> std::io::Result<()> {
     std::fs::create_dir_all(&config.root)?;
     clear_abandoned(&config.root);
     let server = Arc::new(Server {
         config,
         stats,
-        profile: std::sync::RwLock::new(Arc::new(profile::Epoch::new(profile, seed, 1))),
+        profile: std::sync::RwLock::new(Arc::new(profile::Epoch::new(profile, seed, 1, overload))),
         previous_profiles: Default::default(),
         next_connection: Default::default(),
         key_locks: std::array::from_fn(|_| std::sync::Mutex::new(())),
@@ -393,7 +414,12 @@ impl Server {
                         .lock()
                         .unwrap()
                         .push(serde_json::to_value(current.as_ref()).unwrap());
-                    *current = Arc::new(profile::Epoch::new(name, seed, current.version + 1));
+                    *current = Arc::new(profile::Epoch::new(
+                        name,
+                        seed,
+                        current.version + 1,
+                        current.overload,
+                    ));
                 }
                 _ => {
                     return error_handled(
@@ -424,12 +450,13 @@ impl Server {
                     .map_or("", |(_, key)| key),
             )
         };
-        let wait = epoch.wait(
+        let admission = epoch.wait(
             connection,
             ordinal,
             &key,
             method != Method::GET && method != Method::HEAD,
         );
+        let wait = admission.unwrap_or_default();
         // GET can open and stat the object while modeled storage latency elapses.
         // Writes still pay admission before consuming their incoming body.
         let read = method == Method::GET || method == Method::HEAD;
@@ -446,7 +473,15 @@ impl Server {
             .map(str::to_owned);
         // A ranged read is its own request type: it transfers a different amount.
         let request_kind = stats::request_kind(&method, &query, range.is_some());
-        let mut handled = if method == Method::GET && query.contains("list-type=2") {
+        let mut handled = if admission.is_none() {
+            let mut rejected = error_handled(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "SlowDown",
+                "Please reduce your request rate.",
+            );
+            rejected.stats_key = key;
+            rejected
+        } else if method == Method::GET && query.contains("list-type=2") {
             self.list_objects(&path, &query).await
         } else if method == Method::GET && query.contains("uploadId=") {
             // Listing the parts of an upload, which is a read of the upload rather than
