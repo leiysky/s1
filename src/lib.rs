@@ -249,7 +249,7 @@ pub async fn serve_until(
             biased;
             () = &mut shutdown => break Ok(()),
             Some(_) = connections.join_next(), if !connections.is_empty() => {}
-            accepted = listener.accept() => match accepted {
+            accepted = listener.accept(), if cfg!(feature = "hyper") || connections.len() < 256 => match accepted {
                 Ok((stream, _peer)) => {
                     let server = Arc::clone(&server);
                     let stopped = stopped.clone();
@@ -257,10 +257,10 @@ pub async fn serve_until(
                     connections.spawn(hyper_server::serve(stream, server, stopped));
                     #[cfg(not(feature = "hyper"))]
                     {
-                        let runtime = tokio::runtime::Handle::current();
-                        connections.spawn_blocking(move || {
-                            let _ = native::serve(stream, server, stopped, runtime);
-                        });
+                        match native::start_connection(stream, server, stopped) {
+                            Ok(done) => { connections.spawn(async move { let _ = done.await; }); }
+                            Err(error) => break Err(error),
+                        }
                     }
                 }
                 Err(error) => break Err(error),
@@ -675,7 +675,7 @@ impl Server {
         };
         let temporary = parent.join(format!(".tmp-{}", next_temporary_name()));
         let metadata =
-            match assemble_parts(&staging, &listed, &temporary, self.config.min_part_size).await {
+            match assemble_parts(&staging, listed, &temporary, self.config.min_part_size).await {
                 Ok(metadata) => metadata,
                 Err(handled) => return *handled,
             };
@@ -1444,30 +1444,34 @@ fn text_between(haystack: &str, opening: &str, closing: &str) -> Option<String> 
 /// replaces a part while completion is in flight cannot change the bytes being copied.
 async fn assemble_parts(
     staging: &std::path::Path,
+    parts: Vec<(u32, String)>,
+    temporary: &std::path::Path,
+    min_part_size: u64,
+) -> Result<std::fs::Metadata, Box<Handled>> {
+    let staging = staging.to_owned();
+    let temporary = temporary.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let result = copy_parts(&staging, &parts, &temporary, min_part_size);
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temporary);
+        }
+        result
+    })
+    .await
+    .map_err(|error| Box::new(io_error_handled(&std::io::Error::other(error))))?
+}
+
+fn copy_parts(
+    staging: &std::path::Path,
     parts: &[(u32, String)],
     temporary: &std::path::Path,
     min_part_size: u64,
 ) -> Result<std::fs::Metadata, Box<Handled>> {
-    let mut output = tokio::fs::File::create(temporary)
-        .await
-        .map_err(|error| Box::new(io_error_handled(&error)))?;
-    let result = copy_parts(staging, parts, &mut output, min_part_size).await;
-    if result.is_err() {
-        drop(output);
-        let _ = tokio::fs::remove_file(temporary).await;
-    }
-    result
-}
-
-async fn copy_parts(
-    staging: &std::path::Path,
-    parts: &[(u32, String)],
-    output: &mut tokio::fs::File,
-    min_part_size: u64,
-) -> Result<std::fs::Metadata, Box<Handled>> {
+    let mut output =
+        std::fs::File::create(temporary).map_err(|error| Box::new(io_error_handled(&error)))?;
     for (index, (number, expected)) in parts.iter().enumerate() {
         let part = staging.join("parts").join(format!("{number:05}"));
-        let mut input = tokio::fs::File::open(&part).await.map_err(|error| {
+        let mut input = std::fs::File::open(&part).map_err(|error| {
             Box::new(if error.kind() != std::io::ErrorKind::NotFound {
                 io_error_handled(&error)
             } else if !staging.exists() {
@@ -1486,7 +1490,6 @@ async fn copy_parts(
         })?;
         let metadata = input
             .metadata()
-            .await
             .map_err(|error| Box::new(io_error_handled(&error)))?;
         if metadata_tag(&metadata) != expected.trim() {
             return Err(Box::new(error_handled(
@@ -1502,13 +1505,38 @@ async fn copy_parts(
                 "a part other than the last is smaller than the minimum",
             )));
         }
-        tokio::io::copy(&mut input, output)
-            .await
-            .map_err(|error| Box::new(io_error_handled(&error)))?;
+        copy_part(&mut input, &mut output).map_err(|error| Box::new(io_error_handled(&error)))?;
     }
-    finish_file(output)
-        .await
+    output
+        .metadata()
         .map_err(|error| Box::new(io_error_handled(&error)))
+}
+
+#[cfg(target_vendor = "apple")]
+fn copy_part(input: &mut std::fs::File, output: &mut std::fs::File) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+
+    // Both descriptors are valid. COPYFILE_DATA copies only data and uses the
+    // current write offset, which already points past the preceding parts.
+    let status = unsafe {
+        libc::fcopyfile(
+            input.as_raw_fd(),
+            output.as_raw_fd(),
+            std::ptr::null_mut(),
+            libc::COPYFILE_DATA,
+        )
+    };
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn copy_part(input: &mut std::fs::File, output: &mut std::fs::File) -> std::io::Result<()> {
+    // File-to-file std::io::copy uses copy_file_range on Linux where supported.
+    std::io::copy(input, output).map(|_| ())
 }
 
 /// A name no other in-flight upload will pick.

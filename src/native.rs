@@ -35,7 +35,21 @@ const CHUNK: usize = 1024 * 1024;
 const IDLE_POLL: Duration = Duration::from_millis(250);
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
 
-pub(super) fn serve(
+pub(super) fn start_connection(
+    stream: tokio::net::TcpStream,
+    server: Arc<Server>,
+    stopped: watch::Receiver<bool>,
+) -> io::Result<tokio::sync::oneshot::Receiver<()>> {
+    let runtime = Handle::current();
+    let (finished, done) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new().spawn(move || {
+        let _ = serve(stream, server, stopped, runtime);
+        let _ = finished.send(());
+    })?;
+    Ok(done)
+}
+
+fn serve(
     stream: tokio::net::TcpStream,
     server: Arc<Server>,
     stopped: watch::Receiver<bool>,
