@@ -1977,6 +1977,13 @@ fn error_handled(status: StatusCode, code: &str, message: &str) -> Handled {
 
 /// Reports a file-system failure the way a storage service would.
 fn io_error_handled(error: &std::io::Error) -> Handled {
+    if error.kind() == std::io::ErrorKind::StorageFull {
+        return error_handled(
+            StatusCode::INSUFFICIENT_STORAGE,
+            "InsufficientStorage",
+            &error.to_string(),
+        );
+    }
     let status = match error.kind() {
         std::io::ErrorKind::NotFound => StatusCode::NOT_FOUND,
         std::io::ErrorKind::PermissionDenied => StatusCode::FORBIDDEN,
