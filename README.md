@@ -96,3 +96,5 @@ it ran against is.
 ## Licence
 
 Apache-2.0.
+
+When the backing filesystem reports that it is full, s1 returns HTTP 507 with XML code `InsufficientStorage` and the operating system error message.
