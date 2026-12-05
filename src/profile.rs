@@ -136,6 +136,19 @@ impl Epoch {
     }
 }
 
+pub(super) async fn sleep(wait: Duration) -> Duration {
+    if wait.is_zero() {
+        return Duration::ZERO;
+    }
+    let before = Instant::now();
+    #[cfg(feature = "hyper")]
+    tokio::time::sleep(wait).await;
+    // Native dispatch owns a dedicated connection thread.
+    #[cfg(not(feature = "hyper"))]
+    std::thread::sleep(wait);
+    before.elapsed()
+}
+
 pub(super) fn rate(profile: u64, manual: u64) -> u64 {
     match (manual, profile) {
         (0, n) | (n, 0) => n,

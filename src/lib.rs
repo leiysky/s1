@@ -427,16 +427,14 @@ impl Server {
             &key,
             method != Method::GET && method != Method::HEAD,
         );
-        let mut injected = std::time::Duration::ZERO;
-        if !wait.is_zero() {
-            let before = fastant::Instant::now();
-            #[cfg(feature = "hyper")]
-            tokio::time::sleep(wait).await;
-            // Native dispatch runs on the connection's own blocking thread.
-            #[cfg(not(feature = "hyper"))]
-            std::thread::sleep(wait);
-            injected = before.elapsed();
-        }
+        // GET can open and stat the object while modeled storage latency elapses.
+        // Writes still pay admission before consuming their incoming body.
+        let read = method == Method::GET || method == Method::HEAD;
+        let mut injected = if read {
+            std::time::Duration::ZERO
+        } else {
+            profile::sleep(wait).await
+        };
         let attempt = request
             .headers()
             .get("x-goose-attempt")
@@ -491,6 +489,13 @@ impl Server {
                 "operation is not supported",
             )
         };
+        if read && !wait.is_zero() {
+            let processing = started.elapsed().saturating_sub(handled.injected);
+            injected = profile::sleep(wait.saturating_sub(processing)).await;
+            if let Some(accounting) = &handled.accounted {
+                accounting.add_injected(injected);
+            }
+        }
         // A streamed body already recorded itself when it finished; anything else is
         // accounted here, where the whole response is complete.
         if handled.accounted.is_none() {

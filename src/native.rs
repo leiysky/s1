@@ -427,6 +427,8 @@ fn write_file(
     } else {
         response.remaining
     };
+    let total = remaining;
+    let pacing_start = Instant::now();
     while remaining != 0 {
         let count = if response.rate == 0 {
             // Linux caps one sendfile call below 2 GiB. A short write advances the
@@ -434,9 +436,14 @@ fn write_file(
             remaining.min(0x7fff_f000) as usize
         } else {
             let count = remaining.min(CHUNK as u64) as usize;
-            let wait = Duration::from_secs_f64(count as f64 / response.rate as f64);
-            std::thread::sleep(wait);
-            response.accounting.add_injected(wait);
+            let due = Duration::from_secs_f64(
+                (total - remaining + count as u64) as f64 / response.rate as f64,
+            );
+            if let Some(wait) = due.checked_sub(pacing_start.elapsed()) {
+                let before = Instant::now();
+                std::thread::sleep(wait);
+                response.accounting.add_injected(before.elapsed());
+            }
             count
         };
         let sent = match sendfile(socket, &file, &mut offset, count) {
