@@ -1764,11 +1764,9 @@ fn tag_of_path(path: &std::path::Path, metadata: &std::fs::Metadata) -> String {
     }
     // The tail catches an edit that leaves the beginning and the length alone.
     let len = metadata.len();
-    if len > 2 * SAMPLE {
-        if file.seek(std::io::SeekFrom::End(-(SAMPLE as i64))).is_ok() {
-            if let Ok(count) = file.read(&mut buffer) {
-                tag.update(&buffer[..count]);
-            }
+    if len > 2 * SAMPLE && file.seek(std::io::SeekFrom::End(-(SAMPLE as i64))).is_ok() {
+        if let Ok(count) = file.read(&mut buffer) {
+            tag.update(&buffer[..count]);
         }
     }
     tag.finish()
