@@ -125,12 +125,18 @@ fn list(root: &Path) -> io::Result<Vec<String>> {
 }
 
 fn create(root: &Path, name: &str) -> io::Result<()> {
+    create_with(root, name, clone_object)
+}
+
+type CloneObject = fn(&Path, &Path) -> io::Result<()>;
+
+fn create_with(root: &Path, name: &str, clone: CloneObject) -> io::Result<()> {
     validate_name(name)?;
     let directory = store(root)?;
     let staged = stage(&directory)?;
     let objects = staged.path().join("objects");
     fs::create_dir(&objects)?;
-    clone_tree(root, &objects)?;
+    clone_tree(root, &objects, clone)?;
     publish(staged, &directory, name)
 }
 
@@ -156,10 +162,14 @@ fn publish(staged: TempDir, directory: &Path, name: &str) -> io::Result<()> {
 /// Restore a snapshot with the server stopped. Stage all objects before moving any
 /// existing entry. Keep the old tree if the filesystem also fails while rolling back.
 pub fn restore(root: &Path, name: &str) -> io::Result<()> {
+    restore_with(root, name, clone_object)
+}
+
+fn restore_with(root: &Path, name: &str, clone: CloneObject) -> io::Result<()> {
     let snapshot = snapshot_path(root, name)?;
     let directory = store(root)?;
     let staged = stage(&directory)?;
-    clone_tree(&snapshot, staged.path())?;
+    clone_tree(&snapshot, staged.path(), clone)?;
     let old_entries = fs::read_dir(root)?
         .map(|entry| entry.map(|entry| entry.file_name()))
         .collect::<io::Result<Vec<_>>>()?;
@@ -251,13 +261,13 @@ fn walk(
     Ok(())
 }
 
-fn clone_tree(source: &Path, target: &Path) -> io::Result<()> {
+fn clone_tree(source: &Path, target: &Path, clone: CloneObject) -> io::Result<()> {
     walk(source, Path::new(""), &mut |key, directory| {
         let dest = target.join(key);
         if directory {
             fs::create_dir(dest)
         } else {
-            clone_object(&source.join(key), &dest)
+            clone(&source.join(key), &dest)
         }
     })
 }
@@ -288,6 +298,9 @@ fn clone_object(source: &Path, dest: &Path) -> io::Result<()> {
             return Ok(());
         }
     }
+    // A published object inode must remain immutable. PUT and multipart completion
+    // write private temporary files and publish by rename; deleting a key unlinks it.
+    // An in-place write would also modify every snapshot referring to this inode.
     fs::hard_link(source, dest)
 }
 
@@ -440,6 +453,56 @@ fn invalid_bundle() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hard_linked_snapshot_survives_a_service_put_after_restore() {
+        use std::os::unix::fs::MetadataExt;
+        use std::sync::Arc;
+
+        let root = tempfile::tempdir().unwrap();
+        let key = root.path().join("obj");
+        fs::write(&key, b"baseline").unwrap();
+        let hard_link: CloneObject = |src, dst| fs::hard_link(src, dst);
+        create_with(root.path(), "base", hard_link).unwrap();
+        restore_with(root.path(), "base", hard_link).unwrap();
+        let saved = snapshot_path(root.path(), "base").unwrap().join("obj");
+        let inode = fs::metadata(&saved).unwrap().ino();
+        assert_eq!(fs::metadata(&key).unwrap().ino(), inode);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, shutdown) = tokio::sync::oneshot::channel();
+        let config = crate::Config {
+            root: root.path().to_owned(),
+            bucket: "bench".into(),
+            faults: Default::default(),
+            min_part_size: 0,
+        };
+        let server = tokio::spawn(crate::serve_until(
+            config,
+            listener,
+            Arc::new(crate::Stats::new()),
+            async {
+                shutdown.await.unwrap();
+            },
+        ));
+        let response = reqwest::Client::new()
+            .put(format!("http://{addr}/bench/obj"))
+            .header("Connection", "close")
+            .body("replacement")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        stop.send(()).unwrap();
+        server.await.unwrap().unwrap();
+
+        assert_ne!(fs::metadata(&key).unwrap().ino(), inode);
+        assert_eq!(fs::read(&key).unwrap(), b"replacement");
+        assert_eq!(fs::read(&saved).unwrap(), b"baseline");
+        restore_with(root.path(), "base", hard_link).unwrap();
+        assert_eq!(fs::read(key).unwrap(), b"baseline");
+    }
 
     #[test]
     fn restore_and_pack_reconstruct_the_frozen_tree() {
