@@ -251,6 +251,9 @@ pub async fn serve_until(
             Some(_) = connections.join_next(), if !connections.is_empty() => {}
             accepted = listener.accept(), if cfg!(feature = "hyper") || connections.len() < 256 => match accepted {
                 Ok((stream, _peer)) => {
+                    if let Err(error) = stream.set_nodelay(true) {
+                        break Err(error);
+                    }
                     let server = Arc::clone(&server);
                     let stopped = stopped.clone();
                     #[cfg(feature = "hyper")]
