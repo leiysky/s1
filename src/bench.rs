@@ -120,10 +120,9 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn std::er
                             socket = Some(connect(addr)?);
                         }
                         let stream = socket.as_mut().unwrap();
-                        write!(
-                            stream.get_mut(),
-                            "GET /bench/fixture HTTP/1.1\r\nHost: {addr}\r\n{range}\r\n"
-                        )?;
+                        let head =
+                            format!("GET /bench/fixture HTTP/1.1\r\nHost: {addr}\r\n{range}\r\n");
+                        stream.get_mut().write_all(head.as_bytes())?;
                         let (status, len) = read_head(stream)?;
                         require(
                             status == 206 && len == RANGE,
@@ -383,10 +382,10 @@ fn request(
     let mut body = connect(addr)?;
     let socket = body.get_mut();
     let len = source.as_ref().map_or(0, |(_, len)| *len);
-    write!(
-        socket,
+    let head = format!(
         "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Length: {len}\r\n{extra}\r\n"
-    )?;
+    );
+    socket.write_all(head.as_bytes())?;
     if let Some((file, len)) = source {
         require(
             io::copy(&mut file.take(len), socket)? == len,
@@ -399,6 +398,7 @@ fn request(
 
 fn connect(addr: SocketAddr) -> io::Result<BufReader<TcpStream>> {
     let socket = TcpStream::connect(addr)?;
+    socket.set_nodelay(true)?;
     socket.set_read_timeout(Some(Duration::from_secs(60)))?;
     socket.set_write_timeout(Some(Duration::from_secs(60)))?;
     Ok(BufReader::with_capacity(64 * 1024, socket))
