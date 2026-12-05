@@ -84,7 +84,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn std::er
     let cpu_end = cpu_seconds(server.child.id());
     let hot_raw = best(3, || read_file(&input, &mut dev_null, bytes))?.0;
     let cpu = cpu_start
-        .zip(cpu_seconds(server.child.id()))
+        .zip(cpu_end)
         .map(|(before, after)| (after - before) * GB / (bytes * 3) as f64);
     measures.push(json!({
         "name": "hot_get", "service_seconds": hot_server, "raw_seconds": hot_raw,
@@ -240,7 +240,7 @@ fn ranges(lanes: usize, bytes: u64, run: impl Fn(u64) -> io::Result<()> + Sync) 
         let mut workers = Vec::with_capacity(lanes);
         for lane in 0..lanes {
             let run = &run;
-            workers.push(scope.spawn(move || {
+            workers.push(scope.spawn(move || -> io::Result<()> {
                 for block in (lane as u64..bytes / RANGE).step_by(lanes) {
                     run(block * RANGE)?;
                 }
