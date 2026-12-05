@@ -94,22 +94,51 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn std::er
         "pass": bytes as f64 / hot_server / GB >= 5.0 || hot_raw / hot_server >= 0.8,
     }));
     for lanes in lanes {
-        let served = best(3, || {
-            ranges(lanes, bytes, |offset| {
-                let range = format!("Range: bytes={offset}-{}\r\n", offset + RANGE - 1);
-                get(addr, "/bench/fixture", 206, &range, RANGE)
-            })
-        })?
-        .0;
         let raw = best(3, || {
-            ranges(lanes, bytes, |offset| {
+            ranges(lanes, bytes, |blocks| {
                 let mut file = File::open(&input)?;
-                file.seek(SeekFrom::Start(offset))?;
-                read_exact_count(&mut file, RANGE)
+                for block in blocks {
+                    file.seek(SeekFrom::Start(block * RANGE))?;
+                    read_exact_count(&mut file, RANGE)?;
+                }
+                Ok(())
             })
         })?
         .0;
-        measures.push(ratio("hot_range", bytes, raw, served, 0.8, Some(lanes)));
+        for pooled in [false, true] {
+            let served = best(3, || {
+                ranges(lanes, bytes, |blocks| {
+                    let mut socket = None;
+                    for block in blocks {
+                        let offset = block * RANGE;
+                        let range = format!("Range: bytes={offset}-{}\r\n", offset + RANGE - 1);
+                        if !pooled {
+                            get(addr, "/bench/fixture", 206, &range, RANGE)?;
+                            continue;
+                        }
+                        if socket.is_none() {
+                            socket = Some(connect(addr)?);
+                        }
+                        let stream = socket.as_mut().unwrap();
+                        write!(
+                            stream.get_mut(),
+                            "GET /bench/fixture HTTP/1.1\r\nHost: {addr}\r\n{range}\r\n"
+                        )?;
+                        let (status, len) = read_head(stream)?;
+                        require(
+                            status == 206 && len == RANGE,
+                            "unexpected pooled Range response",
+                        )?;
+                        read_count(&mut stream.take(len), len)?;
+                    }
+                    Ok(())
+                })
+            })?
+            .0;
+            let mut row = ratio("hot_range", bytes, raw, served, 0.8, Some(lanes));
+            row["connection"] = json!(if pooled { "pooled" } else { "fresh" });
+            measures.push(row);
+        }
     }
     let put_bytes = bytes / 2;
     let served = best(3, || {
@@ -254,16 +283,17 @@ fn cpu_seconds(_pid: u32) -> Option<f64> {
     None
 }
 
-fn ranges(lanes: usize, bytes: u64, run: impl Fn(u64) -> io::Result<()> + Sync) -> io::Result<()> {
+fn ranges(
+    lanes: usize,
+    bytes: u64,
+    run: impl Fn(std::iter::StepBy<std::ops::Range<u64>>) -> io::Result<()> + Sync,
+) -> io::Result<()> {
     thread::scope(|scope| {
         let mut workers = Vec::with_capacity(lanes);
         for lane in 0..lanes {
             let run = &run;
             workers.push(scope.spawn(move || -> io::Result<()> {
-                for block in (lane as u64..bytes / RANGE).step_by(lanes) {
-                    run(block * RANGE)?;
-                }
-                Ok(())
+                run((lane as u64..bytes / RANGE).step_by(lanes))
             }));
         }
         for worker in workers {
@@ -346,9 +376,8 @@ fn request(
     extra: &str,
     source: Option<(File, u64)>,
 ) -> io::Result<HttpResponse> {
-    let mut socket = TcpStream::connect(addr)?;
-    socket.set_read_timeout(Some(Duration::from_secs(60)))?;
-    socket.set_write_timeout(Some(Duration::from_secs(60)))?;
+    let mut body = connect(addr)?;
+    let socket = body.get_mut();
     let len = source.as_ref().map_or(0, |(_, len)| *len);
     write!(
         socket,
@@ -356,11 +385,22 @@ fn request(
     )?;
     if let Some((file, len)) = source {
         require(
-            io::copy(&mut file.take(len), &mut socket)? == len,
+            io::copy(&mut file.take(len), socket)? == len,
             "PUT input ended early",
         )?;
     }
-    let mut body = BufReader::with_capacity(64 * 1024, socket);
+    let (status, len) = read_head(&mut body)?;
+    Ok(HttpResponse { status, len, body })
+}
+
+fn connect(addr: SocketAddr) -> io::Result<BufReader<TcpStream>> {
+    let socket = TcpStream::connect(addr)?;
+    socket.set_read_timeout(Some(Duration::from_secs(60)))?;
+    socket.set_write_timeout(Some(Duration::from_secs(60)))?;
+    Ok(BufReader::with_capacity(64 * 1024, socket))
+}
+
+fn read_head(body: &mut BufReader<TcpStream>) -> io::Result<(u16, u64)> {
     let mut line = String::new();
     body.read_line(&mut line)?;
     let status = line
@@ -383,7 +423,7 @@ fn request(
             }
         }
     }
-    Ok(HttpResponse { status, len, body })
+    Ok((status, len))
 }
 
 fn require(condition: bool, message: &str) -> io::Result<()> {
