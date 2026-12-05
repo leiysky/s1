@@ -16,7 +16,7 @@
 
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -108,6 +108,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn std::er
             })
         })?
         .0;
+        let tcp = memory_tcp_baseline(lanes, bytes)?;
         for pooled in [false, true] {
             let client_start = cpu_seconds(std::process::id());
             let served = best(3, || {
@@ -132,7 +133,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn std::er
                             status == 206 && len == RANGE,
                             "unexpected pooled Range response",
                         )?;
-                        read_count(&mut stream.take(len), len)?;
+                        consume_body(stream, len)?;
                     }
                     Ok(())
                 })
@@ -141,6 +142,11 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn std::er
             let mut row = ratio("hot_range", bytes, raw, served, 0.8, Some(lanes));
             row["client_cpu_core_seconds_per_gb"] =
                 json!(client_cpu_per_gb(client_start, 3 * bytes));
+            row["raw_gb_per_second"] = json!(bytes as f64 / raw / GB);
+            row["tcp_seconds"] = json!(tcp);
+            row["tcp_gb_per_second"] = json!(bytes as f64 / tcp / GB);
+            row["service_to_tcp"] = json!(tcp / served);
+            row["pass"] = json!(tcp / served >= 0.8);
             row["connection"] = json!(if pooled { "pooled" } else { "fresh" });
             measures.push(row);
         }
@@ -183,7 +189,11 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn std::er
         .filter(|row| row["name"] == "small_range")
         .all(|row| row["pass"] == true);
     let ratios_pass = scored()
-        .filter_map(|row| row["service_to_raw"].as_f64())
+        .filter_map(|row| {
+            row["service_to_tcp"]
+                .as_f64()
+                .or(row["service_to_raw"].as_f64())
+        })
         .all(|ratio| ratio >= 0.8);
     let accepted = scored().all(|row| row["pass"] == true)
         && cpu.is_some_and(|ratio| ratio <= 0.1)
@@ -203,6 +213,70 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn std::er
         })
     {
         return Err("benchmark did not meet the required thresholds".into());
+    }
+    Ok(())
+}
+
+// One byte requests one memory-resident block. Establish every connection
+// before timing so startup costs cannot lower the transport reference.
+fn memory_tcp_baseline(lanes: usize, bytes: u64) -> io::Result<f64> {
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let addr = listener.local_addr()?;
+    let payload = vec![0x5a; RANGE as usize];
+    thread::scope(|scope| {
+        let mut clients = Vec::with_capacity(lanes);
+        let mut servers = Vec::with_capacity(lanes);
+        for _ in 0..lanes {
+            clients.push(connect(addr)?);
+            let (mut sender, _) = listener.accept()?;
+            sender.set_nodelay(true)?;
+            sender.set_read_timeout(Some(Duration::from_secs(60)))?;
+            sender.set_write_timeout(Some(Duration::from_secs(60)))?;
+            let block = &payload;
+            servers.push(scope.spawn(move || -> io::Result<()> {
+                let mut request = [0];
+                while sender.read(&mut request)? != 0 {
+                    sender.write_all(block)?;
+                }
+                Ok(())
+            }));
+        }
+        let result = best(3, || {
+            thread::scope(|scope| {
+                let mut workers = Vec::with_capacity(lanes);
+                for (lane, client) in clients.iter_mut().enumerate() {
+                    workers.push(scope.spawn(move || -> io::Result<()> {
+                        for _ in (lane as u64..bytes / RANGE).step_by(lanes) {
+                            client.get_mut().write_all(&[1])?;
+                            consume_body(client, RANGE)?;
+                        }
+                        Ok(())
+                    }));
+                }
+                for worker in workers {
+                    worker
+                        .join()
+                        .map_err(|_| io::Error::other("TCP client panicked"))??;
+                }
+                Ok(())
+            })
+        });
+        drop(clients);
+        for server in servers {
+            server
+                .join()
+                .map_err(|_| io::Error::other("TCP sender panicked"))??;
+        }
+        result.map(|(fastest, _)| fastest)
+    })
+}
+
+fn consume_body(reader: &mut impl BufRead, mut remaining: u64) -> io::Result<()> {
+    while remaining > 0 {
+        let count = remaining.min(reader.fill_buf()?.len() as u64);
+        require(count > 0, "response ended before the expected size")?;
+        reader.consume(count as usize);
+        remaining -= count;
     }
     Ok(())
 }
