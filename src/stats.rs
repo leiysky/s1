@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use hyper::Method;
+use http::Method;
 use serde_json::json;
 
 /// The kinds of request the store reports separately.

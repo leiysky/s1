@@ -30,13 +30,19 @@ path = "src/lib.rs"
 name = "s1"
 path = "src/main.rs"
 
+[features]
+hyper = ["dep:hyper", "dep:hyper-util"]
+
 [dependencies]
 bytes = "1"
 fastant = "0.1"
 hashcrew = { version = "0.3", default-features = false, features = ["xxhash"] }
+http = "1"
+http-body = "1"
 http-body-util = "0.1"
-hyper = { version = "1", features = ["server", "http1"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
+httparse = "1"
+hyper = { version = "1", optional = true, features = ["server", "http1"] }
+hyper-util = { version = "0.1", optional = true, features = ["tokio"] }
 serde_json = "1"
 tokio = { version = "1", features = [
   "rt-multi-thread",
@@ -51,6 +57,9 @@ tokio = { version = "1", features = [
 
 [target.'cfg(any(target_os = "linux", target_vendor = "apple"))'.dependencies]
 rustix = { version = "1", features = ["fs"] }
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 opendal = { version = "0.59.1", default-features = false, features = ["services-s3"] }

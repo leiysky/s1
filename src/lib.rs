@@ -36,26 +36,33 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use http::{Method, Request, Response, StatusCode, header};
 use http_body_util::BodyExt;
-use http_body_util::Full;
-use hyper::Method;
-use hyper::Request;
-use hyper::Response;
-use hyper::StatusCode;
-use hyper::body::Incoming;
-use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
 use tokio::net::TcpListener;
 
+#[cfg(feature = "hyper")]
+mod hyper_server;
+#[cfg(not(feature = "hyper"))]
+mod native;
 mod stats;
 
-/// A response body: complete, or one that fails after a prefix.
-type ResBody = http_body_util::combinators::UnsyncBoxBody<Bytes, std::io::Error>;
+type ReqBody = http_body_util::combinators::UnsyncBoxBody<Bytes, std::io::Error>;
+
+enum ResBody {
+    Bytes(Bytes),
+    File(FileResponse),
+}
+
+struct FileResponse {
+    file: tokio::fs::File,
+    offset: u64,
+    remaining: u64,
+    rate: u64,
+    accounting: Arc<BodyAccounting>,
+}
 
 fn full(bytes: Bytes) -> ResBody {
-    Full::new(bytes)
-        .map_err(|never| match never {})
-        .boxed_unsync()
+    ResBody::Bytes(bytes)
 }
 
 /// Statistics for a streamed response: the numbers are only known when the body ends,
@@ -246,14 +253,15 @@ pub async fn serve_until(
                 Ok((stream, _peer)) => {
                     let server = Arc::clone(&server);
                     let stopped = stopped.clone();
-                    connections.spawn(async move {
-                        let budget = server.config.faults.short_read_bytes;
-                        if budget == 0 {
-                            serve_connection(TokioIo::new(stream), server, stopped).await;
-                        } else {
-                            serve_connection(TruncatingIo::new(stream, budget), server, stopped).await;
-                        }
-                    });
+                    #[cfg(feature = "hyper")]
+                    connections.spawn(hyper_server::serve(stream, server, stopped));
+                    #[cfg(not(feature = "hyper"))]
+                    {
+                        let runtime = tokio::runtime::Handle::current();
+                        connections.spawn_blocking(move || {
+                            let _ = native::serve(stream, server, stopped, runtime);
+                        });
+                    }
                 }
                 Err(error) => break Err(error),
             },
@@ -264,28 +272,6 @@ pub async fn serve_until(
     while connections.join_next().await.is_some() {}
     let flush_result = sync_data_root(&server.config.root);
     accept_result.and(flush_result)
-}
-
-async fn serve_connection(
-    io: impl hyper::rt::Read + hyper::rt::Write + Unpin,
-    server: Arc<Server>,
-    mut stopped: tokio::sync::watch::Receiver<bool>,
-) {
-    let service = service_fn(move |request| {
-        let server = Arc::clone(&server);
-        async move { server.handle(request).await }
-    });
-    let builder = hyper::server::conn::http1::Builder::new();
-    let connection = builder.serve_connection(io, service);
-    tokio::pin!(connection);
-    tokio::select! {
-        biased;
-        () = async { let _ = stopped.wait_for(|stop| *stop).await; } => {
-            connection.as_mut().graceful_shutdown();
-            let _ = connection.await;
-        }
-        _ = &mut connection => {}
-    }
 }
 
 #[cfg(target_os = "linux")]
@@ -308,171 +294,26 @@ fn sync_data_root(root: &std::path::Path) -> std::io::Result<()> {
     std::fs::File::open(root)?.sync_all()
 }
 
-/// Passes traffic through, but stops writing a response body after a fixed number of
-/// bytes and reports an I/O error, so a client sees fewer bytes than the response
-/// advertised. Only installed when a truncated read is asked for.
-struct TruncatingIo {
-    inner: tokio::net::TcpStream,
-    budget: u64,
-    written_body: u64,
-    /// The last three bytes written, so a header boundary split across writes is found.
-    tail: Vec<u8>,
-    header_done: bool,
-    exhausted: bool,
-}
-
-impl TruncatingIo {
-    fn new(inner: tokio::net::TcpStream, budget: u64) -> Self {
-        Self {
-            inner,
-            budget,
-            written_body: 0,
-            tail: Vec::new(),
-            header_done: false,
-            exhausted: false,
-        }
-    }
-
-    /// How many bytes of `buf` belong to the body, and where the header ends.
-    fn split_body(&mut self, buf: &[u8]) -> usize {
-        if self.header_done {
-            return 0;
-        }
-        let mut window = self.tail.clone();
-        window.extend_from_slice(buf);
-        match find_header_end(&window) {
-            Some(end) => {
-                self.header_done = true;
-                // `end` counts from the start of the window, which began with the bytes
-                // already written before this buffer.
-                end.saturating_sub(self.tail.len())
-            }
-            None => {
-                // Keep only enough to recognise a boundary split across two writes.
-                let keep = window.len().saturating_sub(3);
-                self.tail = window[keep..].to_vec();
-                buf.len()
-            }
-        }
-    }
-}
-
-/// The index just past a `\r\n\r\n` sequence, if the buffer holds one.
-fn find_header_end(window: &[u8]) -> Option<usize> {
-    window
-        .windows(4)
-        .position(|bytes| bytes == b"\r\n\r\n")
-        .map(|index| index + 4)
-}
-
-impl hyper::rt::Read for TruncatingIo {
-    fn poll_read(
-        self: std::pin::Pin<&mut Self>,
-        context: &mut std::task::Context<'_>,
-        mut cursor: hyper::rt::ReadBufCursor<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        use tokio::io::AsyncRead as _;
-
-        let this = self.get_mut();
-        // The read side is untouched: build the buffer hyper offered and hand it over.
-        // SAFETY: the buffer is only exposed as uninitialised memory, and the number of
-        // bytes actually filled is reported back through `advance`.
-        let mut buffer = tokio::io::ReadBuf::uninit(unsafe { cursor.as_mut() });
-        let before = buffer.filled().len();
-        let result = std::pin::Pin::new(&mut this.inner).poll_read(context, &mut buffer);
-        if result.is_ready() {
-            let filled = buffer.filled().len() - before;
-            unsafe { cursor.advance(filled) };
-        }
-        result
-    }
-}
-
-impl hyper::rt::Write for TruncatingIo {
-    fn poll_write(
-        self: std::pin::Pin<&mut Self>,
-        context: &mut std::task::Context<'_>,
-        buf: &[u8],
-    ) -> std::task::Poll<std::io::Result<usize>> {
-        use tokio::io::AsyncWrite as _;
-
-        let this = self.get_mut();
-        if this.exhausted {
-            // The client has been served its allowed share; drop the connection.
-            return std::task::Poll::Ready(Err(std::io::Error::other("injected truncation")));
-        }
-        let body_start = this.split_body(buf);
-        let header_bytes = &buf[..body_start];
-        let body_bytes = &buf[body_start..];
-        let remaining = this.budget.saturating_sub(this.written_body) as usize;
-        if body_bytes.len() > remaining {
-            // Write the part that is still allowed, then stop on the next call.
-            let allowed = remaining;
-            let mut written = 0;
-            if !header_bytes.is_empty() {
-                match std::pin::Pin::new(&mut this.inner).poll_write(context, header_bytes) {
-                    std::task::Poll::Ready(Ok(count)) => written += count,
-                    other => return other,
-                }
-            }
-            if allowed > 0 {
-                match std::pin::Pin::new(&mut this.inner)
-                    .poll_write(context, &body_bytes[..allowed])
-                {
-                    std::task::Poll::Ready(Ok(count)) => written += count,
-                    other => return other,
-                }
-            }
-            this.written_body += allowed as u64;
-            this.exhausted = true;
-            return std::task::Poll::Ready(Ok(written));
-        }
-        this.written_body += body_bytes.len() as u64;
-        std::pin::Pin::new(&mut this.inner).poll_write(context, buf)
-    }
-
-    fn poll_flush(
-        self: std::pin::Pin<&mut Self>,
-        context: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        use tokio::io::AsyncWrite as _;
-        std::pin::Pin::new(&mut self.get_mut().inner).poll_flush(context)
-    }
-
-    fn poll_shutdown(
-        self: std::pin::Pin<&mut Self>,
-        context: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        use tokio::io::AsyncWrite as _;
-        std::pin::Pin::new(&mut self.get_mut().inner).poll_shutdown(context)
-    }
-}
-
 impl Server {
-    async fn handle(
-        &self,
-        request: Request<Incoming>,
-    ) -> Result<Response<ResBody>, std::convert::Infallible> {
+    async fn handle(&self, request: Request<ReqBody>) -> Response<ResBody> {
         let method = request.method().clone();
         let path = request.uri().path().to_owned();
         let query = request.uri().query().unwrap_or("").to_owned();
         let range = request
             .headers()
-            .get(hyper::header::RANGE)
+            .get(header::RANGE)
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
 
         if path == "/__stats" {
             // Statistics lookups are not object traffic: they are answered directly and
             // never counted, so a client cannot pollute its own numbers.
-            return Ok(self.stats_response(&query).response);
+            return self.stats_response(&query).response;
         }
         let started = fastant::Instant::now();
         // A ranged read is its own request type: it transfers a different amount.
         let request_kind = stats::request_kind(&method, &query, range.is_some());
-        let handled = if false {
-            unreachable!()
-        } else if method == Method::GET && query.contains("list-type=2") {
+        let handled = if method == Method::GET && query.contains("list-type=2") {
             self.list_objects(&path, &query).await
         } else if method == Method::GET && query.contains("uploadId=") {
             // Listing the parts of an upload, which is a read of the upload rather than
@@ -507,7 +348,7 @@ impl Server {
             error_handled(
                 StatusCode::NOT_IMPLEMENTED,
                 "NotImplemented",
-                "phase 1 serves reads only",
+                "operation is not supported",
             )
         };
         // A streamed body already recorded itself when it finished; anything else is
@@ -525,7 +366,7 @@ impl Server {
                 handled.injected,
             );
         }
-        Ok(handled.response)
+        handled.response
     }
 
     /// Creates or replaces an object. The body streams to a temporary file next to the
@@ -534,8 +375,8 @@ impl Server {
     async fn put_object(
         &self,
         request_path: &str,
-        headers: &hyper::HeaderMap,
-        body: Incoming,
+        headers: &http::HeaderMap,
+        body: ReqBody,
     ) -> Handled {
         let (path, key) = match self.object_path(request_path) {
             Ok(found) => found,
@@ -543,11 +384,11 @@ impl Server {
         };
         let injected = self.inject_latency().await;
         let if_none_match = headers
-            .get(hyper::header::IF_NONE_MATCH)
+            .get(header::IF_NONE_MATCH)
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
         let if_match = headers
-            .get(hyper::header::IF_MATCH)
+            .get(header::IF_MATCH)
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
         // Only `*` is understood here; silently treating another value as `*` would
@@ -638,7 +479,7 @@ impl Server {
         if !published {
             let response = Response::builder()
                 .status(StatusCode::PRECONDITION_FAILED)
-                .header(hyper::header::CONTENT_LENGTH, 0)
+                .header(header::CONTENT_LENGTH, 0)
                 .body(full(Bytes::new()))
                 .expect("valid response");
             // The loser uploaded its whole body before it could be refused, so those
@@ -654,8 +495,8 @@ impl Server {
 
         let response = Response::builder()
             .status(StatusCode::OK)
-            .header(hyper::header::ETAG, metadata_tag(&metadata))
-            .header(hyper::header::CONTENT_LENGTH, 0)
+            .header(header::ETAG, metadata_tag(&metadata))
+            .header(header::CONTENT_LENGTH, 0)
             .body(full(Bytes::new()))
             .expect("valid response");
         let mut handled = Handled::plain(response, written, written);
@@ -689,8 +530,8 @@ impl Server {
         let length = body.len() as u64;
         let response = Response::builder()
             .status(StatusCode::OK)
-            .header(hyper::header::CONTENT_TYPE, "application/xml")
-            .header(hyper::header::CONTENT_LENGTH, length)
+            .header(header::CONTENT_TYPE, "application/xml")
+            .header(header::CONTENT_LENGTH, length)
             .body(full(Bytes::from(body)))
             .expect("valid response");
         let mut handled = Handled::plain(response, length, length);
@@ -702,7 +543,7 @@ impl Server {
 
     /// Receives one part. Each part is its own request type in the statistics, so the
     /// cost of a part can be told from the cost of the completion.
-    async fn upload_part(&self, request_path: &str, query: &str, body: Incoming) -> Handled {
+    async fn upload_part(&self, request_path: &str, query: &str, body: ReqBody) -> Handled {
         let (path, key) = match self.object_path(request_path) {
             Ok(found) => found,
             Err(handled) => return *handled,
@@ -765,8 +606,8 @@ impl Server {
         }
         let response = Response::builder()
             .status(StatusCode::OK)
-            .header(hyper::header::ETAG, metadata_tag(&metadata))
-            .header(hyper::header::CONTENT_LENGTH, 0)
+            .header(header::ETAG, metadata_tag(&metadata))
+            .header(header::CONTENT_LENGTH, 0)
             .body(full(Bytes::new()))
             .expect("valid response");
         let mut handled = Handled::plain(response, written, written);
@@ -779,7 +620,7 @@ impl Server {
     /// Finishes a multipart upload. The parts are copied into one file and published with
     /// a rename; the staging directory is claimed inside the key's lock, so of two
     /// completions racing for the same upload only one can succeed.
-    async fn complete_multipart(&self, request_path: &str, query: &str, body: Incoming) -> Handled {
+    async fn complete_multipart(&self, request_path: &str, query: &str, body: ReqBody) -> Handled {
         let (path, key) = match self.object_path(request_path) {
             Ok(found) => found,
             Err(handled) => return *handled,
@@ -872,8 +713,8 @@ impl Server {
         let length = body.len() as u64;
         let response = Response::builder()
             .status(StatusCode::OK)
-            .header(hyper::header::CONTENT_TYPE, "application/xml")
-            .header(hyper::header::CONTENT_LENGTH, length)
+            .header(header::CONTENT_TYPE, "application/xml")
+            .header(header::CONTENT_LENGTH, length)
             .body(full(Bytes::from(body)))
             .expect("valid response");
         let mut handled = Handled::plain(response, length, length);
@@ -902,7 +743,7 @@ impl Server {
         let _ = tokio::fs::remove_dir_all(&staging).await;
         let response = Response::builder()
             .status(StatusCode::NO_CONTENT)
-            .header(hyper::header::CONTENT_LENGTH, 0)
+            .header(header::CONTENT_LENGTH, 0)
             .body(full(Bytes::new()))
             .expect("valid response");
         let mut handled = Handled::plain(response, 0, 0);
@@ -955,8 +796,8 @@ impl Server {
         let length = body.len() as u64;
         let response = Response::builder()
             .status(StatusCode::OK)
-            .header(hyper::header::CONTENT_TYPE, "application/xml")
-            .header(hyper::header::CONTENT_LENGTH, length)
+            .header(header::CONTENT_TYPE, "application/xml")
+            .header(header::CONTENT_LENGTH, length)
             .body(full(Bytes::from(body)))
             .expect("valid response");
         let mut handled = Handled::plain(response, length, length);
@@ -972,7 +813,7 @@ impl Server {
 
     /// Removes several objects in one request, which is how a client tidies up a run:
     /// every key named is deleted, and a key that is already gone is not an error.
-    async fn delete_objects(&self, request_path: &str, body: Incoming) -> Handled {
+    async fn delete_objects(&self, request_path: &str, body: ReqBody) -> Handled {
         let bucket = request_path.trim_matches('/');
         if bucket != self.config.bucket {
             return error_handled(StatusCode::NOT_FOUND, "NoSuchBucket", "unknown bucket");
@@ -1023,8 +864,8 @@ impl Server {
         let length = body.len() as u64;
         let response = Response::builder()
             .status(StatusCode::OK)
-            .header(hyper::header::CONTENT_TYPE, "application/xml")
-            .header(hyper::header::CONTENT_LENGTH, length)
+            .header(header::CONTENT_TYPE, "application/xml")
+            .header(header::CONTENT_LENGTH, length)
             .body(full(Bytes::from(body)))
             .expect("valid response");
         let mut handled = Handled::plain(response, length, length);
@@ -1053,7 +894,7 @@ impl Server {
         }
         let response = Response::builder()
             .status(StatusCode::NO_CONTENT)
-            .header(hyper::header::CONTENT_LENGTH, 0)
+            .header(header::CONTENT_LENGTH, 0)
             .body(full(Bytes::new()))
             .expect("valid response");
         let mut handled = Handled::plain(response, 0, 0);
@@ -1076,8 +917,8 @@ impl Server {
         let length = body.len() as u64;
         let response = Response::builder()
             .status(StatusCode::OK)
-            .header(hyper::header::CONTENT_TYPE, "application/json")
-            .header(hyper::header::CONTENT_LENGTH, length)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CONTENT_LENGTH, length)
             .body(full(Bytes::from(body)))
             .expect("valid response");
         Handled::plain(response, length, length)
@@ -1130,8 +971,8 @@ impl Server {
                 // A HEAD transfers no body: the object size is only advertised.
                 let response = Response::builder()
                     .status(StatusCode::OK)
-                    .header(hyper::header::CONTENT_LENGTH, metadata.len())
-                    .header(hyper::header::ETAG, metadata_tag(&metadata))
+                    .header(header::CONTENT_LENGTH, metadata.len())
+                    .header(header::ETAG, metadata_tag(&metadata))
                     .body(full(Bytes::new()))
                     .expect("valid response");
                 Handled {
@@ -1237,8 +1078,8 @@ impl Server {
         let length = body.len() as u64;
         let response = Response::builder()
             .status(StatusCode::OK)
-            .header(hyper::header::CONTENT_TYPE, "application/xml")
-            .header(hyper::header::CONTENT_LENGTH, length)
+            .header(header::CONTENT_TYPE, "application/xml")
+            .header(header::CONTENT_LENGTH, length)
             .body(full(Bytes::from(body)))
             .expect("valid response");
         Handled {
@@ -1260,13 +1101,11 @@ impl Server {
         started_at: fastant::Instant,
         kind: &'static str,
     ) -> Handled {
-        use tokio::io::AsyncSeekExt;
-
         let (path, key) = match self.object_path(request_path) {
             Ok(found) => found,
             Err(handled) => return *handled,
         };
-        let mut file = match tokio::fs::File::open(&path).await {
+        let file = match tokio::fs::File::open(&path).await {
             Ok(file) => file,
             Err(_) => return error_handled(StatusCode::NOT_FOUND, "NoSuchKey", "no such key"),
         };
@@ -1304,7 +1143,7 @@ impl Server {
                         "the requested range cannot be satisfied",
                     );
                     handled.response.headers_mut().insert(
-                        hyper::header::CONTENT_RANGE,
+                        header::CONTENT_RANGE,
                         format!("bytes */{length}").parse().expect("valid header"),
                     );
                     handled.injected = delay_injected;
@@ -1314,23 +1153,15 @@ impl Server {
                 RangeOutcome::Ignore => (0, length, StatusCode::OK),
             },
         };
-        if file
-            .seek(std::io::SeekFrom::Start(start_byte))
-            .await
-            .is_err()
-        {
-            return error_handled(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", "seek");
-        }
-
-        let body_len = (end_byte - start_byte) as usize;
+        let body_len = end_byte - start_byte;
         let mut builder = Response::builder()
             .status(status)
-            .header(hyper::header::CONTENT_LENGTH, body_len)
-            .header(hyper::header::ACCEPT_RANGES, "bytes")
-            .header(hyper::header::ETAG, metadata_tag(&metadata));
+            .header(header::CONTENT_LENGTH, body_len)
+            .header(header::ACCEPT_RANGES, "bytes")
+            .header(header::ETAG, metadata_tag(&metadata));
         if status == StatusCode::PARTIAL_CONTENT {
             builder = builder.header(
-                hyper::header::CONTENT_RANGE,
+                header::CONTENT_RANGE,
                 format!(
                     "bytes {}-{}/{length}",
                     start_byte,
@@ -1347,24 +1178,22 @@ impl Server {
             Arc::clone(&self.stats),
             kind,
             &key,
-            body_len as u64,
+            body_len,
             started_at,
             delay_injected,
         );
-        // A truncated read is produced at the socket (see `TruncatingIo`): the body
-        // streams whole here, because hyper converts a body that stops short into an
-        // aborted connection before a single byte of it is written.
-        let body = stream_file(
+        let body = ResBody::File(FileResponse {
             file,
-            body_len,
-            self.config.faults.bytes_per_second,
-            Arc::clone(&accounting),
-        );
+            offset: start_byte,
+            remaining: body_len,
+            rate: self.config.faults.bytes_per_second,
+            accounting: Arc::clone(&accounting),
+        });
         let response = builder.body(body).expect("valid response");
         Handled {
             response,
-            body_bytes: body_len as u64,
-            content_length: body_len as u64,
+            body_bytes: body_len,
+            content_length: body_len,
             injected: delay_injected,
             accounted: Some(accounting),
             stats_key: key,
@@ -1376,7 +1205,7 @@ impl Server {
 
 /// Streams a request body into `temporary`, returning the number of bytes written.
 async fn write_body_to(
-    mut body: Incoming,
+    mut body: ReqBody,
     temporary: &std::path::Path,
     fail_after_bytes: u64,
     bytes_per_second: u64,
@@ -1540,7 +1369,7 @@ fn next_upload_id() -> String {
 }
 
 /// Reads a whole request body, which for a completion is a short list of parts.
-async fn collect_body(mut body: Incoming) -> Result<Vec<u8>, Box<Handled>> {
+async fn collect_body(mut body: ReqBody) -> Result<Vec<u8>, Box<Handled>> {
     use http_body_util::BodyExt as _;
 
     let mut collected = Vec::new();
@@ -1726,113 +1555,6 @@ fn create_object(temporary: &std::path::Path, path: &std::path::Path) -> std::io
     Ok(())
 }
 
-/// Streams `len` bytes of `file` as a response body, reading one chunk at a time so a
-/// whole-object read of a large file is never buffered, and pacing the chunks when a
-/// rate limit is set so the first byte is not delayed by the whole transfer.
-///
-/// The rate is **per request**: two concurrent transfers each get the full rate, which
-/// a caller comparing engines records as `bandwidth-scope=request`.
-fn stream_file(
-    file: tokio::fs::File,
-    len: usize,
-    bytes_per_second: u64,
-    accounting: Arc<BodyAccounting>,
-) -> ResBody {
-    FileBody {
-        file: Some(file),
-        remaining: len,
-        bytes_per_second,
-        pending: None,
-        accounting,
-    }
-    .boxed_unsync()
-}
-
-type ChunkFuture = std::pin::Pin<
-    Box<
-        dyn std::future::Future<Output = (tokio::fs::File, Result<Bytes, std::io::Error>)>
-            + Send
-            + 'static,
-    >,
->;
-
-/// A body that reads the next chunk of a file each time it is polled.
-struct FileBody {
-    file: Option<tokio::fs::File>,
-    remaining: usize,
-    bytes_per_second: u64,
-    pending: Option<ChunkFuture>,
-    accounting: Arc<BodyAccounting>,
-}
-
-impl hyper::body::Body for FileBody {
-    type Data = Bytes;
-    type Error = std::io::Error;
-
-    fn poll_frame(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, std::io::Error>>> {
-        use tokio::io::AsyncReadExt;
-
-        // Each chunk costs one blocking-pool hop, so the chunk is large enough to keep the
-        // read overhead in the noise: see the throughput note in the README.
-        const CHUNK: usize = 4 * 1024 * 1024;
-        loop {
-            if let Some(pending) = self.pending.take() {
-                let mut pending = pending;
-                match pending.as_mut().poll(cx) {
-                    std::task::Poll::Ready((file, result)) => {
-                        self.file = Some(file);
-                        match result {
-                            Ok(bytes) => {
-                                self.remaining = self.remaining.saturating_sub(bytes.len());
-                                return std::task::Poll::Ready(Some(Ok(hyper::body::Frame::data(
-                                    bytes,
-                                ))));
-                            }
-                            Err(error) => {
-                                self.accounting.finish();
-                                return std::task::Poll::Ready(Some(Err(error)));
-                            }
-                        }
-                    }
-                    std::task::Poll::Pending => {
-                        self.pending = Some(pending);
-                        return std::task::Poll::Pending;
-                    }
-                }
-            }
-            if self.remaining == 0 {
-                self.accounting.finish();
-                return std::task::Poll::Ready(None);
-            }
-            let mut file = self.file.take().expect("file is present between chunks");
-            let take = self.remaining.min(CHUNK);
-            let rate = self.bytes_per_second;
-            let pacing = Arc::clone(&self.accounting);
-            self.pending = Some(Box::pin(async move {
-                let mut buffer = vec![0_u8; take];
-                match file.read_exact(&mut buffer).await {
-                    Ok(_) => {
-                        if rate > 0 {
-                            // The real sleep, not an estimate, is what the caller sees
-                            // as injected delay.
-                            let wait =
-                                std::time::Duration::from_secs_f64(take as f64 / rate as f64);
-                            tokio::time::sleep(wait).await;
-                            pacing.add_injected(wait);
-                        }
-                        pacing.add_bytes(take);
-                        (file, Ok(Bytes::from(buffer)))
-                    }
-                    Err(error) => (file, Err(error)),
-                }
-            }));
-        }
-    }
-}
-
 fn collect<'a>(
     root: &'a std::path::Path,
     dir: &'a std::path::Path,
@@ -1968,7 +1690,7 @@ fn error_handled(status: StatusCode, code: &str, message: &str) -> Handled {
     // An error body is still transferred bytes; nothing is advertised beyond it.
     let length = response
         .headers()
-        .get(hyper::header::CONTENT_LENGTH)
+        .get(header::CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(0);
@@ -1992,8 +1714,8 @@ fn error_response(status: StatusCode, code: &str, message: &str) -> Response<Res
     );
     Response::builder()
         .status(status)
-        .header(hyper::header::CONTENT_TYPE, "application/xml")
-        .header(hyper::header::CONTENT_LENGTH, body.len())
+        .header(header::CONTENT_TYPE, "application/xml")
+        .header(header::CONTENT_LENGTH, body.len())
         .body(full(Bytes::from(body)))
         .expect("valid response")
 }
@@ -3051,6 +2773,35 @@ mod serve_tests {
         let listing = request(&endpoint, "GET", "/goose?list-type=2&prefix=placed", &[]).await;
         let body = String::from_utf8(listing.body).unwrap();
         assert!(body.contains(&format!("<ETag>{}</ETag>", escape(&head.headers["etag"]))));
+    }
+
+    #[tokio::test]
+    async fn chunked_put_and_range_can_share_a_connection() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (endpoint, _) = start(dir.path(), ReadFaults::default()).await;
+        let stream = tokio::net::TcpStream::connect(endpoint.trim_start_matches("http://"))
+            .await
+            .unwrap();
+        let mut socket = BufReader::new(stream);
+        socket.get_mut().write_all(
+            b"PUT /goose/data HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nExpect: 100-continue\r\n\r\n"
+        ).await.unwrap();
+        let mut status = String::new();
+        socket.read_line(&mut status).await.unwrap();
+        assert!(status.starts_with("HTTP/1.1 100 "), "{status}");
+        let mut line = String::new();
+        socket.read_line(&mut line).await.unwrap();
+        assert_eq!(line, "\r\n");
+        socket.get_mut().write_all(
+            b"4\r\n0123\r\n4\r\n4567\r\n0\r\n\r\nGET /goose/data HTTP/1.1\r\nHost: localhost\r\nRange: bytes=2-5\r\nConnection: close\r\n\r\n"
+        ).await.unwrap();
+        let mut rest = String::new();
+        socket.read_to_string(&mut rest).await.unwrap();
+        assert!(rest.starts_with("HTTP/1.1 200 "), "{rest}");
+        assert!(rest.contains("HTTP/1.1 206 "), "{rest}");
+        assert!(rest.ends_with("\r\n\r\n2345"), "{rest}");
     }
 
     #[tokio::test]
