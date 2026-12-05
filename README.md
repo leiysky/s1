@@ -1,0 +1,82 @@
+# s1
+
+A small S3-compatible object store for tests and benchmarks, with request accounting.
+
+It serves one bucket from a local directory over path-style requests, needs no
+authentication, and reports what each key was asked for. That last part is the point:
+a benchmark can count the round trips an engine really makes instead of estimating
+them, and can tell a length probe from a read.
+
+```
+s1 --root /var/tmp/bench-bucket --bucket bench --address 127.0.0.1:9000
+```
+
+## What it speaks
+
+| request | behaviour |
+| --- | --- |
+| `GET /<bucket>/<key>` | the object; `Range` gives `206` with `Content-Range`, an unsatisfiable range `416` |
+| `HEAD /<bucket>/<key>` | the length and tag, no body |
+| `GET /<bucket>?list-type=2` | `ListObjectsV2` with `prefix`, `max-keys` and `continuation-token` |
+| `PUT /<bucket>/<key>` | upload; `If-None-Match: *` creates only if absent, `If-Match` replaces only if the tag matches, either answering `412` otherwise |
+| `DELETE /<bucket>/<key>` | remove one object; `204` whether or not it was there |
+| `POST /<bucket>?delete` | remove many objects in one request, honouring `Quiet` |
+| `POST /<bucket>/<key>?uploads` | start a multipart upload |
+| `PUT …?partNumber=N&uploadId=…` | upload one part |
+| `GET …?uploadId=…` | list the parts received so far |
+| `POST …?uploadId=…` | complete the upload; the parts are assembled and published with a rename |
+| `DELETE …?uploadId=…` | abort the upload |
+
+Writes are published by renaming a temporary file, so a half-written object is never
+visible, and a conditional write compares and renames under a per-key lock, so two
+requests racing for one key cannot both succeed. Completion validates the part tags,
+the order and the size of every part but the last, as a real store does.
+
+`GET /__stats?prefix=…` answers counters, not objects:
+
+```json
+{
+  "prefix": "runs/",
+  "by_request_type": { "head": {"requests": 3}, "range": {"requests": 12}, "…": {"…": 0} },
+  "by_prefix": { "requests": 15, "body_bytes": 4194304, "server_elapsed_us_total": 8123,
+                 "injected_us_total": 0, "injected_read_us_total": 0,
+                 "injected_write_us_total": 0, "deleted_objects": 0 },
+  "by_key": { "runs/1/seg-0": {"requests": 2, "body_bytes": 65536, "…": 0} },
+  "by_key_request_type": { "runs/1/seg-0": {"head": 1, "range": 1} }
+}
+```
+
+`body_bytes` counts bytes actually transferred, so a `HEAD` contributes none and a
+client that disconnects mid-transfer is only credited with what it read. Counters are
+recorded when a transfer ends rather than when its headers are sent.
+
+## Deliberately disturbing a run
+
+```
+--delay-ms N               sleep before answering
+--bytes-per-second N       cap reads; the wait is reported as injected, not as work
+--write-bytes-per-second N cap writes; defaults to the read cap so a limit never
+                           applies to one direction only
+--short-read-bytes N       advertise the real length but deliver only N bytes
+--put-fail-after-bytes N   fail an upload part-way, leaving nothing behind
+--min-part-size N          the smallest part other than the last
+```
+
+## One instance per data directory
+
+The directory is the database: an object is a file, and a rename publishes it. Nothing
+coordinates two processes writing the same directory, and the startup cleanup of what
+an interrupted request left behind assumes it is alone. Run one instance per directory;
+for more concurrency use more connections, not more servers.
+
+## What it does not do
+
+- **Authentication.** Every request is treated as allowed. Do not expose it.
+- **Pagination beyond one page per request.** A listing is paged with `max-keys`, but
+  delimiters (`delimiter=/` and `CommonPrefixes`) are not implemented: keys are always
+  returned flat.
+- **Object versioning, lifecycle rules, tagging, ACLs.** None of them.
+
+## Licence
+
+Apache-2.0.
