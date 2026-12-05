@@ -196,8 +196,14 @@ fn cold_read(
     bytes: u64,
     sink: &mut File,
 ) -> io::Result<Option<Value>> {
-    let file = File::open(path)?;
-    let check = || {
+    // Use distinct inodes so a completed sendfile cannot pin the raw reader's pages.
+    let raw_path = path.with_file_name(".raw-cold");
+    let mut raw_file = File::create(&raw_path)?;
+    io::copy(&mut File::open(path)?, &mut raw_file)?;
+    raw_file.sync_all()?;
+    drop(raw_file);
+    let check = |path: &Path| {
+        let file = File::open(path)?;
         // sendfile may finish before the kernel releases its last socket references.
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
@@ -214,10 +220,11 @@ fn cold_read(
             thread::sleep(Duration::from_millis(20));
         }
     };
-    check()?;
+    check(path)?;
     let service = timed(|| get(addr, "/bench/fixture", 200, "", bytes))?;
-    check()?;
-    let raw = timed(|| read_file(path, sink, bytes))?;
+    check(&raw_path)?;
+    let raw = timed(|| read_file(&raw_path, sink, bytes))?;
+    fs::remove_file(raw_path)?;
     Ok(Some(ratio("cold_get", bytes, raw, service, 0.9, None)))
 }
 
