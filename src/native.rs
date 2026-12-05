@@ -122,7 +122,6 @@ fn serve(
             keep_alive,
             server.config.faults.short_read_bytes,
             response,
-            &runtime,
         )?;
         idle_since = Instant::now();
         if !keep_alive || !whole_body {
@@ -368,7 +367,6 @@ fn write_response(
     keep_alive: bool,
     short_read: u64,
     response: Response<ResBody>,
-    runtime: &Handle,
 ) -> io::Result<bool> {
     let (parts, body) = response.into_parts();
     let version = if version == Version::HTTP_10 {
@@ -403,19 +401,14 @@ fn write_response(
     match body {
         ResBody::Bytes(bytes) => socket.write_all(&bytes)?,
         ResBody::File(file) => {
-            write_file(socket, file, short_read, runtime)?;
+            write_file(socket, file, short_read)?;
         }
     }
     Ok(!truncated)
 }
 
-fn write_file(
-    socket: &mut TcpStream,
-    response: FileResponse,
-    short_read: u64,
-    runtime: &Handle,
-) -> io::Result<()> {
-    let mut file = runtime.block_on(response.file.into_std());
+fn write_file(socket: &mut TcpStream, response: FileResponse, short_read: u64) -> io::Result<()> {
+    let mut file = response.file;
     let mut offset = response.offset;
     let mut remaining = if short_read > 0 {
         response.remaining.min(short_read)
