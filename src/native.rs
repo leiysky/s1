@@ -40,11 +40,12 @@ pub(super) fn start_connection(
     stream: tokio::net::TcpStream,
     server: Arc<Server>,
     stopped: watch::Receiver<bool>,
+    connection: u64,
 ) -> io::Result<tokio::sync::oneshot::Receiver<()>> {
     let runtime = Handle::current();
     let (finished, done) = tokio::sync::oneshot::channel();
     std::thread::Builder::new().spawn(move || {
-        let _ = serve(stream, server, stopped, runtime);
+        let _ = serve(stream, server, stopped, connection, runtime);
         let _ = finished.send(());
     })?;
     Ok(done)
@@ -54,6 +55,7 @@ fn serve(
     stream: tokio::net::TcpStream,
     server: Arc<Server>,
     stopped: watch::Receiver<bool>,
+    connection: u64,
     runtime: Handle,
 ) -> io::Result<()> {
     let mut socket = stream.into_std()?;
@@ -61,6 +63,7 @@ fn serve(
     socket.set_write_timeout(Some(IO_TIMEOUT))?;
     let mut input = BufReader::with_capacity(64 * 1024, socket.try_clone()?);
 
+    let mut ordinal = 0;
     let mut idle_since = Instant::now();
     while !should_stop(&stopped) {
         socket.set_read_timeout(Some(IDLE_POLL))?;
@@ -108,7 +111,8 @@ fn serve(
 
         let state = Arc::new(Mutex::new(Inbound { input, framing }));
         let request = request.map(|()| RequestBody(Arc::clone(&state)).boxed_unsync());
-        let response = runtime.block_on(server.handle(request));
+        ordinal += 1;
+        let response = runtime.block_on(server.handle(request, connection, ordinal));
         let inbound = Arc::into_inner(state)
             .expect("the handler released the request body")
             .into_inner()
@@ -422,6 +426,8 @@ fn write_file(
     } else {
         response.remaining
     };
+    let total = remaining;
+    let pacing_start = Instant::now();
     while remaining != 0 {
         let count = if response.rate == 0 {
             // Linux caps one sendfile call below 2 GiB. A short write advances the
@@ -429,9 +435,14 @@ fn write_file(
             remaining.min(0x7fff_f000) as usize
         } else {
             let count = remaining.min(CHUNK as u64) as usize;
-            let wait = Duration::from_secs_f64(count as f64 / response.rate as f64);
-            std::thread::sleep(wait);
-            response.accounting.add_injected(wait);
+            let due = Duration::from_secs_f64(
+                (total - remaining + count as u64) as f64 / response.rate as f64,
+            );
+            if let Some(wait) = due.checked_sub(pacing_start.elapsed()) {
+                let before = Instant::now();
+                std::thread::sleep(wait);
+                response.accounting.add_injected(before.elapsed());
+            }
             count
         };
         let sent = match sendfile(socket, &file, &mut offset, count) {

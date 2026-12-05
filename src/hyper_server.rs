@@ -31,12 +31,19 @@ pub(super) async fn serve(
     stream: TcpStream,
     server: Arc<crate::Server>,
     stopped: watch::Receiver<bool>,
+    connection_id: u64,
 ) {
     let budget = server.config.faults.short_read_bytes;
     if budget == 0 {
-        serve_connection(TokioIo::new(stream), server, stopped).await;
+        serve_connection(TokioIo::new(stream), server, stopped, connection_id).await;
     } else {
-        serve_connection(TruncatingIo::new(stream, budget), server, stopped).await;
+        serve_connection(
+            TruncatingIo::new(stream, budget),
+            server,
+            stopped,
+            connection_id,
+        )
+        .await;
     }
 }
 
@@ -50,6 +57,8 @@ fn to_hyper_body(body: ResBody) -> Body {
             offset: Some(body.offset),
             remaining: body.remaining,
             bytes_per_second: body.rate,
+            pacing_start: tokio::time::Instant::now(),
+            total: body.remaining,
             pending: None,
             accounting: body.accounting,
         }
@@ -61,14 +70,17 @@ async fn serve_connection(
     io: impl hyper::rt::Read + hyper::rt::Write + Unpin,
     server: Arc<crate::Server>,
     mut stopped: tokio::sync::watch::Receiver<bool>,
+    connection_id: u64,
 ) {
+    let ordinal = std::sync::atomic::AtomicU64::new(1);
     let service = service_fn(move |request| {
+        let ordinal = ordinal.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let server = Arc::clone(&server);
         async move {
             let request = request.map(|body: hyper::body::Incoming| {
                 body.map_err(std::io::Error::other).boxed_unsync()
             });
-            let response = server.handle(request).await;
+            let response = server.handle(request, connection_id, ordinal).await;
             Ok::<_, std::convert::Infallible>(response.map(to_hyper_body))
         }
     });
@@ -239,6 +251,8 @@ struct FileBody {
     offset: Option<u64>,
     remaining: u64,
     bytes_per_second: u64,
+    pacing_start: tokio::time::Instant,
+    total: u64,
     pending: Option<ChunkFuture>,
     accounting: Arc<BodyAccounting>,
 }
@@ -289,6 +303,8 @@ impl hyper::body::Body for FileBody {
             let take = self.remaining.min(CHUNK) as usize;
             let offset = self.offset.take();
             let rate = self.bytes_per_second;
+            let pacing_start = self.pacing_start;
+            let cumulative = self.total - self.remaining + take as u64;
             let pacing = Arc::clone(&self.accounting);
             self.pending = Some(Box::pin(async move {
                 if let Some(offset) = offset {
@@ -302,10 +318,15 @@ impl hyper::body::Body for FileBody {
                         if rate > 0 {
                             // The real sleep, not an estimate, is what the caller sees
                             // as injected delay.
-                            let wait =
-                                std::time::Duration::from_secs_f64(take as f64 / rate as f64);
-                            tokio::time::sleep(wait).await;
-                            pacing.add_injected(wait);
+                            let deadline = pacing_start
+                                + std::time::Duration::from_secs_f64(
+                                    cumulative as f64 / rate as f64,
+                                );
+                            let before = tokio::time::Instant::now();
+                            if before < deadline {
+                                tokio::time::sleep_until(deadline).await;
+                                pacing.add_injected(before.elapsed());
+                            }
                         }
                         pacing.add_bytes(take);
                         (file, Ok(Bytes::from(buffer)))

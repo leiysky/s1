@@ -1,0 +1,30 @@
+name: Storage profile calibration
+on:
+  pull_request:
+    paths:
+      - src/profile.rs
+      - scripts/check-profiles.py
+      - .github/workflows/profile-calibration.yml
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - run: cargo +stable build --locked --release --bin s1
+      - run: python3 scripts/check-profiles.py target/release/s1 > profile-check.json
+      - name: Report measured latency and throughput
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          report = json.loads(Path("profile-check.json").read_text())
+          print("Binary SHA-256", report["binary_sha256"])
+          for name, trial in report["profiles"].items():
+              print(name, "p50/p90/p99 ms", trial["small_range_ms_p50_p90_p99"])
+              for index, transfer in enumerate(trial["transfer_16mib"], 1):
+                  print(name, "stream", index, transfer)
+          PY

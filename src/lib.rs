@@ -45,8 +45,10 @@ mod hyper_server;
 #[cfg(not(feature = "hyper"))]
 mod native;
 pub mod page_cache;
+mod profile;
 pub mod snapshot;
 mod stats;
+pub use profile::StorageProfile;
 
 type ReqBody = http_body_util::combinators::UnsyncBoxBody<Bytes, std::io::Error>;
 
@@ -220,6 +222,9 @@ pub const DEFAULT_MIN_PART_SIZE: u64 = 5 * 1024 * 1024;
 pub const MAX_PART_NUMBER: u32 = 10_000;
 
 struct Server {
+    profile: std::sync::RwLock<Arc<profile::Epoch>>,
+    previous_profiles: std::sync::Mutex<Vec<serde_json::Value>>,
+    next_connection: std::sync::atomic::AtomicU64,
     config: Config,
     stats: Arc<Stats>,
     // Serialize replacement and deletion with If-Match. A fixed set of locks keeps
@@ -243,11 +248,25 @@ pub async fn serve_until(
     stats: Arc<Stats>,
     shutdown: impl Future<Output = ()>,
 ) -> std::io::Result<()> {
+    serve_until_with_profile(config, listener, stats, StorageProfile::Zero, 0, shutdown).await
+}
+
+pub async fn serve_until_with_profile(
+    config: Config,
+    listener: TcpListener,
+    stats: Arc<Stats>,
+    profile: StorageProfile,
+    seed: u64,
+    shutdown: impl Future<Output = ()>,
+) -> std::io::Result<()> {
     std::fs::create_dir_all(&config.root)?;
     clear_abandoned(&config.root);
     let server = Arc::new(Server {
         config,
         stats,
+        profile: std::sync::RwLock::new(Arc::new(profile::Epoch::new(profile, seed, 1))),
+        previous_profiles: Default::default(),
+        next_connection: Default::default(),
         key_locks: std::array::from_fn(|_| std::sync::Mutex::new(())),
     });
     let (stop, stopped) = tokio::sync::watch::channel(false);
@@ -266,14 +285,15 @@ pub async fn serve_until(
                     let server = Arc::clone(&server);
                     let stopped = stopped.clone();
                     let connection = server.stats.connection();
+                    let connection_id=server.connection_id();
                     #[cfg(feature = "hyper")]
                     connections.spawn(async move {
                         let _connection = connection;
-                        hyper_server::serve(stream, server, stopped).await;
+                        hyper_server::serve(stream, server, stopped, connection_id).await;
                     });
                     #[cfg(not(feature = "hyper"))]
                     {
-                        match native::start_connection(stream, server, stopped) {
+                        match native::start_connection(stream, server, stopped, connection_id) {
                             Ok(done) => { connections.spawn(async move {
                                 let _connection = connection;
                                 let _ = done.await;
@@ -317,7 +337,16 @@ fn sync_data_root(root: &std::path::Path) -> std::io::Result<()> {
 }
 
 impl Server {
-    async fn handle(&self, request: Request<ReqBody>) -> Response<ResBody> {
+    fn connection_id(&self) -> u64 {
+        self.next_connection
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+    async fn handle(
+        &self,
+        request: Request<ReqBody>,
+        connection: u64,
+        ordinal: u64,
+    ) -> Response<ResBody> {
         let method = request.method().clone();
         let path = request.uri().path().to_owned();
         let query = request.uri().query().unwrap_or("").to_owned();
@@ -335,16 +364,89 @@ impl Server {
         if path == "/__cache" && method == Method::GET {
             return self.cache_response(&query).await.response;
         }
+        if path == "/__profile" {
+            let mut current = self.profile.write().unwrap();
+            match method {
+                Method::GET => {}
+                Method::PUT => {
+                    let params = parse_query(&query);
+                    let Ok(name) = params.get("name").map_or("", String::as_str).parse() else {
+                        return error_handled(
+                            StatusCode::BAD_REQUEST,
+                            "InvalidArgument",
+                            "invalid profile name",
+                        )
+                        .response;
+                    };
+                    let seed = match params.get("seed").map(|s| s.parse()).transpose() {
+                        Ok(value) => value.unwrap_or(current.seed),
+                        Err(_) => {
+                            return error_handled(
+                                StatusCode::BAD_REQUEST,
+                                "InvalidArgument",
+                                "invalid seed",
+                            )
+                            .response;
+                        }
+                    };
+                    self.previous_profiles
+                        .lock()
+                        .unwrap()
+                        .push(serde_json::to_value(current.as_ref()).unwrap());
+                    *current = Arc::new(profile::Epoch::new(name, seed, current.version + 1));
+                }
+                _ => {
+                    return error_handled(
+                        StatusCode::METHOD_NOT_ALLOWED,
+                        "MethodNotAllowed",
+                        "use GET or PUT",
+                    )
+                    .response;
+                }
+            }
+            return json_response(serde_json::to_vec(current.as_ref()).unwrap()).response;
+        }
+        let started = fastant::Instant::now();
+        let epoch = {
+            let active = self.profile.read().unwrap();
+            active
+                .requests_started
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Arc::clone(&active)
+        };
+        let rate = epoch.bandwidth(connection);
+        let key = if query.contains("list-type=2") {
+            parse_query(&query).remove("prefix").unwrap_or_default()
+        } else {
+            percent_decode(
+                path.trim_start_matches('/')
+                    .split_once('/')
+                    .map_or("", |(_, key)| key),
+            )
+        };
+        let wait = epoch.wait(
+            connection,
+            ordinal,
+            &key,
+            method != Method::GET && method != Method::HEAD,
+        );
+        // GET can open and stat the object while modeled storage latency elapses.
+        // Writes still pay admission before consuming their incoming body.
+        let read = method == Method::GET || method == Method::HEAD;
+        let mut injected = if read {
+            std::time::Duration::ZERO
+        } else {
+            profile::sleep(wait).await
+        };
         let attempt = request
             .headers()
             .get("x-goose-attempt")
             .and_then(|value| value.to_str().ok())
             .filter(|value| !value.is_empty())
             .map(str::to_owned);
-        let started = fastant::Instant::now();
         // A ranged read is its own request type: it transfers a different amount.
         let request_kind = stats::request_kind(&method, &query, range.is_some());
-        let handled = if method == Method::GET && query.contains("list-type=2") {
+        let mut handled = if method == Method::GET && query.contains("list-type=2") {
             self.list_objects(&path, &query).await
         } else if method == Method::GET && query.contains("uploadId=") {
             // Listing the parts of an upload, which is a read of the upload rather than
@@ -357,16 +459,18 @@ impl Server {
                 &path,
                 range.as_deref(),
                 started,
+                injected,
+                rate,
                 request_kind,
                 attempt.clone(),
             )
             .await
         } else if method == Method::PUT && query.contains("uploadId=") {
             let (_, body) = request.into_parts();
-            self.upload_part(&path, &query, body).await
+            self.upload_part(&path, &query, body, rate).await
         } else if method == Method::PUT {
             let (parts, body) = request.into_parts();
-            self.put_object(&path, &parts.headers, body).await
+            self.put_object(&path, &parts.headers, body, rate).await
         } else if method == Method::POST && query == "delete" {
             // A batch delete names its keys in the body, so the path carries only the
             // bucket: it has to be answered before an object key is looked for.
@@ -388,9 +492,31 @@ impl Server {
                 "operation is not supported",
             )
         };
+        if read && !wait.is_zero() {
+            let processing = started.elapsed().saturating_sub(handled.injected);
+            // The zero-profile measurement includes the handler's own work.
+            // Deduct whichever is larger so that time is counted only once.
+            let overhead = std::time::Duration::from_micros(epoch.read_transport_overhead_us);
+            let mut target = wait;
+            if let ResBody::File(file) = handled.response.body_mut() {
+                // A small response can pay its entire transfer budget in the
+                // first-byte timer. Two short sleeps otherwise incur two wakeups.
+                if file.remaining <= 16 * 1024 && file.rate != 0 {
+                    target += std::time::Duration::from_secs_f64(
+                        file.remaining as f64 / file.rate as f64,
+                    );
+                    file.rate = 0;
+                }
+            }
+            injected = profile::sleep(target.saturating_sub(processing.max(overhead))).await;
+            if let Some(accounting) = &handled.accounted {
+                accounting.add_injected(injected);
+            }
+        }
         // A streamed body already recorded itself when it finished; anything else is
         // accounted here, where the whole response is complete.
         if handled.accounted.is_none() {
+            handled.injected += injected;
             let elapsed = started.elapsed();
             let processing = elapsed.saturating_sub(handled.injected);
             self.stats.observe(
@@ -406,6 +532,16 @@ impl Server {
                 },
             );
         }
+        handled
+            .response
+            .headers_mut()
+            .insert("x-s1-profile-version", epoch.version.into());
+        if rate > 0 {
+            handled
+                .response
+                .headers_mut()
+                .insert("x-s1-profile-bytes-per-second", rate.into());
+        }
         handled.response
     }
 
@@ -417,6 +553,7 @@ impl Server {
         request_path: &str,
         headers: &http::HeaderMap,
         body: ReqBody,
+        rate: u64,
     ) -> Handled {
         let (path, key) = match self.object_path(request_path) {
             Ok(found) => found,
@@ -462,7 +599,7 @@ impl Server {
             body,
             &temporary,
             self.config.faults.put_fail_after_bytes,
-            self.config.faults.write_bytes_per_second,
+            profile::rate(rate, self.config.faults.write_bytes_per_second),
         )
         .await
         {
@@ -583,7 +720,13 @@ impl Server {
 
     /// Receives one part. Each part is its own request type in the statistics, so the
     /// cost of a part can be told from the cost of the completion.
-    async fn upload_part(&self, request_path: &str, query: &str, body: ReqBody) -> Handled {
+    async fn upload_part(
+        &self,
+        request_path: &str,
+        query: &str,
+        body: ReqBody,
+        rate: u64,
+    ) -> Handled {
         let (path, key) = match self.object_path(request_path) {
             Ok(found) => found,
             Err(handled) => return *handled,
@@ -625,7 +768,7 @@ impl Server {
             body,
             &temporary,
             self.config.faults.put_fail_after_bytes,
-            self.config.faults.write_bytes_per_second,
+            profile::rate(rate, self.config.faults.write_bytes_per_second),
         )
         .await
         {
@@ -952,12 +1095,15 @@ impl Server {
 
     fn stats_response(&self, query: &str) -> Handled {
         let params = parse_query(query);
-        let body = serde_json::to_vec_pretty(&self.stats.filtered(
+        let mut stats = self.stats.filtered(
             params.get("prefix").map(String::as_str),
             params.get("attempt").map(String::as_str),
-        ))
-        .unwrap_or_default();
-        json_response(body)
+        );
+        let active = self.profile.read().unwrap();
+        stats["profile"] = serde_json::to_value(active.as_ref()).unwrap();
+        stats["previous_profiles"] =
+            serde_json::Value::Array(self.previous_profiles.lock().unwrap().clone());
+        json_response(serde_json::to_vec_pretty(&stats).unwrap())
     }
 
     async fn cache_response(&self, query: &str) -> Handled {
@@ -1175,11 +1321,14 @@ impl Server {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn get_object(
         &self,
         request_path: &str,
         range: Option<&str>,
         started_at: fastant::Instant,
+        profile_wait: std::time::Duration,
+        rate: u64,
         kind: &'static str,
         attempt: Option<String>,
     ) -> Handled {
@@ -1263,13 +1412,13 @@ impl Server {
             attempt,
             body_len,
             started_at,
-            delay_injected,
+            delay_injected + profile_wait,
         );
         let body = ResBody::File(FileResponse {
             file,
             offset: start_byte,
             remaining: body_len,
-            rate: self.config.faults.bytes_per_second,
+            rate: profile::rate(rate, self.config.faults.bytes_per_second),
             accounting: Arc::clone(&accounting),
         });
         let response = builder.body(body).expect("valid response");
@@ -1301,6 +1450,7 @@ async fn write_body_to(
         Ok(file) => file,
         Err(error) => return Err((Box::new(io_error_handled(&error)), 0, injected)),
     };
+    let transfer_start = tokio::time::Instant::now();
     let mut written = 0_u64;
     while let Some(frame) = body.frame().await {
         let frame = match frame {
@@ -1330,10 +1480,15 @@ async fn write_body_to(
         // A rate limit on the write side, paced per chunk so the wait is spread over the
         // upload rather than applied once at the end.
         if bytes_per_second > 0 {
-            let wait =
-                std::time::Duration::from_secs_f64(chunk.len() as f64 / bytes_per_second as f64);
-            tokio::time::sleep(wait).await;
-            injected += wait;
+            // Pace cumulative bytes so timer rounding on small HTTP frames does
+            // not compound into a much lower effective connection bandwidth.
+            let deadline = transfer_start
+                + std::time::Duration::from_secs_f64(written as f64 / bytes_per_second as f64);
+            let before = tokio::time::Instant::now();
+            if deadline > before {
+                tokio::time::sleep_until(deadline).await;
+                injected += before.elapsed();
+            }
         }
         if fail_after_bytes > 0 && written >= fail_after_bytes {
             // A storage failure part-way through: nothing of the object may remain, so
@@ -2102,6 +2257,53 @@ mod serve_tests {
             .await
             .unwrap();
         tokio::fs::write(path, bytes).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn storage_profile_switch_shapes_source_and_exchange() {
+        let dir = tempfile::tempdir().unwrap();
+        write_file(dir.path(), "source/item", b"source").await;
+        let (endpoint, _) = start(dir.path(), ReadFaults::default()).await;
+        for (index, name) in ["s3-express", "s3-standard", "zero"]
+            .into_iter()
+            .enumerate()
+        {
+            let changed = request(
+                &endpoint,
+                "PUT",
+                &format!("/__profile?name={name}&seed=42"),
+                &[],
+            )
+            .await;
+            assert_eq!(changed.status, 200);
+            let version = (index + 2).to_string();
+            let model: serde_json::Value = serde_json::from_slice(&changed.body).unwrap();
+            assert_eq!(model["seed"], 42);
+            assert_eq!(model["profile"], name);
+            let read = request(
+                &endpoint,
+                "GET",
+                "/goose/source/item",
+                &[("Range", "bytes=0-2")],
+            )
+            .await;
+            assert_eq!(read.body, b"sou");
+            assert_eq!(read.headers["x-s1-profile-version"], version);
+            let write =
+                request_with_body(&endpoint, "PUT", "/goose/exchange/item", &[], b"test").await;
+            assert_eq!(write.headers["x-s1-profile-version"], version);
+            let out = request(&endpoint, "GET", "/goose/exchange/item", &[]).await;
+            assert_eq!(out.body, b"test");
+        }
+        let stats = request(&endpoint, "GET", "/__stats?prefix=exchange/", &[]).await;
+        let totals: serde_json::Value = serde_json::from_slice(&stats.body).unwrap();
+        assert_eq!(totals["profile"]["version"], 4);
+        assert_eq!(totals["by_prefix"]["requests"], 6);
+        for key in ["injected_read_us_total", "injected_write_us_total"] {
+            assert!(totals["by_prefix"][key].as_u64().unwrap() >= 10_000);
+        }
+        let bad = request(&endpoint, "PUT", "/__profile?name=other", &[]).await;
+        assert_eq!(bad.status, 400);
     }
 
     #[tokio::test]

@@ -184,3 +184,57 @@ Pooled 4 MiB Range reached 54.2%, 54.2% and 55.4% at 8, 16 and 32 lanes.
 The complete `--check` returned 1. Both small Range checks passed. At 8 KiB,
 HTTP p50 was 460 µs and pread p50 was 4 µs. At 64 KiB they were 433 µs and
 12 µs. These are end-to-end latencies on a persistent loopback connection.
+
+### Storage profiles
+
+Choose a storage model with `--profile zero|s3-standard|s3-standard-pessimistic|s3-express` and a
+repeatable integer `--seed` (default 0). Start all comparison runs with the
+same binary, seed, request sequence and connection pattern. Save the response
+to `GET /__profile` with the benchmark. The initial version is 1.
+
+| Profile | First-byte delay in ms (min / median / p95 / p99 / max) | Per-connection MiB/s | Read / write requests/s per prefix |
+|---|---|---|---|
+| zero (default) | 0 | unlimited | unlimited |
+| s3-standard | 10 / 30 / 63.75 / 150 / 300 | 50–100 | 11,000 / 3,500 |
+| s3-standard-pessimistic | 50 / 100 / 200 / 400 / 800 | 50–100 | 11,000 / 3,500 |
+| s3-express | 0.5 / 3 / 8 / 15 / 30 | 100–250 | 200,000 / 100,000 |
+
+These are initial simulator estimates pending same-region cloud calibration.
+The Standard median follows the 30 ms base latency in [AnyBlob, §2.8](https://www.vldb.org/pvldb/vol16/p2769-durner.pdf). Its p90 and p99 (60 and 150 ms) are model estimates. The pessimistic preset keeps a 100 ms median for sensitivity checks. The Standard bandwidth range comes from leiysky's measurements. AWS describes
+typical Standard latency and per-prefix request rates in its
+[performance guide](https://docs.aws.amazon.com/AmazonS3/latest/userguide/optimizing-performance.html).
+Its [Express guide](https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-express-optimizing-performance.html)
+describes single-digit millisecond latency. The [AWS S3 FAQ](https://aws.amazon.com/s3/faqs/) lists the default directory-bucket rates. Applying
+Express rates to each simulated prefix and assigning its bandwidth and tail
+percentiles are modeling choices.
+
+The seed, TCP accept order and per-connection request ordinal determine the
+latency draw. s1 interpolates between the five percentile points. Each
+connection draws one integer MiB/s ceiling per profile and seed for streaming
+object reads, writes and part uploads. Manual latency adds to the profile delay.
+An explicit nonzero manual read or write ceiling can lower that direction's
+rate. Requests queue for evenly spaced admissions per first key directory
+and direction. Root keys share one prefix, LIST uses its requested prefix,
+and a bucket-level batch delete consumes one root write admission.
+
+Switch profiles during a scan with
+`curl -X PUT 'http://localhost:9000/__profile?name=s3-standard&seed=42'`.
+The response and the `profile` field of `GET /__stats`
+include the effective parameters, seed and version. Each object response carries
+`x-s1-profile-version`; active transfers finish under their original version.
+A switch starts fresh request-rate queues. The existing
+`injected_us_total`, `injected_read_us_total` and `injected_write_us_total`
+counters include profile waits and stream pacing. Take counter differences
+between phases after draining earlier requests. The management and statistics
+endpoints bypass shaping.
+
+Statistics also retain the parameter set and number of object requests started
+under each previous version in `previous_profiles`. These counts cover the
+entire server regardless of the statistics prefix or attempt filter.
+
+The native Linux Express read model includes the measured 436 µs median
+client-to-first-payload cost of a zero-profile 4 KiB loopback Range on the
+data machine. Before emitting a read response it subtracts the larger of this
+baseline and the actual handler preparation time from the first-byte target.
+The effective allowance is reported as `read_transport_overhead_us`. Other
+transports currently use their observed handler preparation time alone.
