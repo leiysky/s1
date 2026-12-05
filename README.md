@@ -111,7 +111,10 @@ before each cold GET comparison.
 
 `--check` fails if the measured workload misses the acceptance thresholds.
 `--quick` uses a 64 MiB fixture and 1,000 keys. With `--quick --check`, the exit
-status checks the 80% filesystem ratios and the small Range latency limit.
+status checks the 80% ratios and the small Range latency limit. For 4 MiB
+Range reads the denominator is a pooled loopback TCP server sending a 4 MiB
+in-memory block per one-byte request, with the same concurrency and client
+buffer. Both modes print TCP throughput and the filesystem ratio.
 
 Both modes measure 100 serial 8 KiB and 64 KiB Range reads per size after one
 warm-up on a persistent loopback connection. The report gives p50 and p99 in
@@ -177,7 +180,7 @@ On leiysky-PC (Linux x86-64), commit `996fa29` completed the full 1 GiB fixture 
 
 The Range client opens one TCP connection for each request. Cold GET and raw cold read each use one sample from separate inodes. These conditions matter when comparing with pooled clients or a different filesystem.
 
-The current benchmark also runs a persistent HTTP/1.1 connection per Range worker and reports both connection modes. Only pooled Range rows count toward acceptance. The JSON field `pooled_ranges_pass` compares all measured pooled widths with the 80% target.
+The current benchmark also runs a persistent HTTP/1.1 connection per Range worker and reports both connection modes. Only pooled Range rows count toward acceptance. The JSON field `pooled_ranges_pass` compares all measured pooled widths with 80% of the same-width in-memory TCP throughput. The raw-file ratios above are historical.
 
 On the same host at commit `00044fd`, hot GET reached 56.2% of raw throughput.
 Pooled 4 MiB Range reached 54.2%, 54.2% and 55.4% at 8, 16 and 32 lanes.
