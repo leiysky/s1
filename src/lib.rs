@@ -44,7 +44,6 @@ use tokio::net::TcpListener;
 mod hyper_server;
 #[cfg(not(feature = "hyper"))]
 mod native;
-#[cfg(target_os = "linux")]
 pub mod page_cache;
 pub mod snapshot;
 mod stats;
@@ -74,6 +73,7 @@ struct BodyAccounting {
     stats: Arc<Stats>,
     kind: &'static str,
     path: String,
+    attempt: Option<String>,
     content_length: u64,
     started: fastant::Instant,
     injected_us: std::sync::atomic::AtomicU64,
@@ -86,6 +86,7 @@ impl BodyAccounting {
         stats: Arc<Stats>,
         kind: &'static str,
         path: &str,
+        attempt: Option<String>,
         content_length: u64,
         started: fastant::Instant,
         injected: std::time::Duration,
@@ -94,6 +95,7 @@ impl BodyAccounting {
             stats,
             kind,
             path: path.to_owned(),
+            attempt,
             content_length,
             started,
             injected_us: std::sync::atomic::AtomicU64::new(injected.as_micros() as u64),
@@ -122,13 +124,17 @@ impl BodyAccounting {
         }
         let total = self.started.elapsed();
         let injected = std::time::Duration::from_micros(self.injected_us.load(Ordering::Relaxed));
-        self.stats.record(
+        self.stats.observe(
             self.kind,
             &self.path,
-            self.body_bytes.load(Ordering::Relaxed),
-            self.content_length,
-            total.saturating_sub(injected),
-            injected,
+            self.attempt.as_deref(),
+            stats::Observation {
+                body_bytes: self.body_bytes.load(Ordering::Relaxed),
+                content_length: self.content_length,
+                processing: total.saturating_sub(injected),
+                injected,
+                deleted_objects: 0,
+            },
         );
     }
 }
@@ -256,12 +262,19 @@ pub async fn serve_until(
                 Ok((stream, _peer)) => {
                     let server = Arc::clone(&server);
                     let stopped = stopped.clone();
+                    let connection = server.stats.connection();
                     #[cfg(feature = "hyper")]
-                    connections.spawn(hyper_server::serve(stream, server, stopped));
+                    connections.spawn(async move {
+                        let _connection = connection;
+                        hyper_server::serve(stream, server, stopped).await;
+                    });
                     #[cfg(not(feature = "hyper"))]
                     {
                         match native::start_connection(stream, server, stopped) {
-                            Ok(done) => { connections.spawn(async move { let _ = done.await; }); }
+                            Ok(done) => { connections.spawn(async move {
+                                let _connection = connection;
+                                let _ = done.await;
+                            }); }
                             Err(error) => break Err(error),
                         }
                     }
@@ -316,6 +329,15 @@ impl Server {
             // never counted, so a client cannot pollute its own numbers.
             return self.stats_response(&query).response;
         }
+        if path == "/__cache" && method == Method::GET {
+            return self.cache_response(&query).await.response;
+        }
+        let attempt = request
+            .headers()
+            .get("x-goose-attempt")
+            .and_then(|value| value.to_str().ok())
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
         let started = fastant::Instant::now();
         // A ranged read is its own request type: it transfers a different amount.
         let request_kind = stats::request_kind(&method, &query, range.is_some());
@@ -328,8 +350,14 @@ impl Server {
         } else if method == Method::HEAD {
             self.head_object(&path).await
         } else if method == Method::GET {
-            self.get_object(&path, range.as_deref(), started, request_kind)
-                .await
+            self.get_object(
+                &path,
+                range.as_deref(),
+                started,
+                request_kind,
+                attempt.clone(),
+            )
+            .await
         } else if method == Method::PUT && query.contains("uploadId=") {
             let (_, body) = request.into_parts();
             self.upload_part(&path, &query, body).await
@@ -362,14 +390,17 @@ impl Server {
         if handled.accounted.is_none() {
             let elapsed = started.elapsed();
             let processing = elapsed.saturating_sub(handled.injected);
-            self.stats.record_deleted(handled.deleted_objects);
-            self.stats.record(
+            self.stats.observe(
                 handled.kind_override.unwrap_or(request_kind),
                 &handled.stats_key,
-                handled.body_bytes,
-                handled.content_length,
-                processing,
-                handled.injected,
+                attempt.as_deref(),
+                stats::Observation {
+                    body_bytes: handled.body_bytes,
+                    content_length: handled.content_length,
+                    processing,
+                    injected: handled.injected,
+                    deleted_objects: handled.deleted_objects,
+                },
             );
         }
         handled.response
@@ -917,17 +948,32 @@ impl Server {
     }
 
     fn stats_response(&self, query: &str) -> Handled {
-        let prefix = parse_query(query).get("prefix").cloned();
-        let body =
-            serde_json::to_vec_pretty(&self.stats.snapshot(prefix.as_deref())).unwrap_or_default();
-        let length = body.len() as u64;
-        let response = Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, "application/json")
-            .header(header::CONTENT_LENGTH, length)
-            .body(full(Bytes::from(body)))
-            .expect("valid response");
-        Handled::plain(response, length, length)
+        let params = parse_query(query);
+        let body = serde_json::to_vec_pretty(&self.stats.filtered(
+            params.get("prefix").map(String::as_str),
+            params.get("attempt").map(String::as_str),
+        ))
+        .unwrap_or_default();
+        json_response(body)
+    }
+
+    async fn cache_response(&self, query: &str) -> Handled {
+        let params = parse_query(query);
+        let prefix = params.get("prefix").cloned().unwrap_or_default();
+        let evict = params.get("evict").is_some_and(|value| value == "1");
+        let root = self.config.root.clone();
+        let operation =
+            tokio::task::spawn_blocking(move || cache_report(root, &prefix, evict)).await;
+        match operation {
+            Ok(Ok(report)) => json_response(serde_json::to_vec_pretty(&report).unwrap_or_default()),
+            Ok(Err(error)) if error.kind() == std::io::ErrorKind::Unsupported => error_handled(
+                StatusCode::NOT_IMPLEMENTED,
+                "EvictionUnavailable",
+                &error.to_string(),
+            ),
+            Ok(Err(error)) => io_error_handled(&error),
+            Err(error) => io_error_handled(&std::io::Error::other(error)),
+        }
     }
 
     /// Maps `/bucket/key` onto the data root, refusing anything that escapes it.
@@ -1132,6 +1178,7 @@ impl Server {
         range: Option<&str>,
         started_at: fastant::Instant,
         kind: &'static str,
+        attempt: Option<String>,
     ) -> Handled {
         let (path, key) = match self.object_path(request_path) {
             Ok(found) => found,
@@ -1210,6 +1257,7 @@ impl Server {
             Arc::clone(&self.stats),
             kind,
             &key,
+            attempt,
             body_len,
             started_at,
             delay_injected,
@@ -1486,6 +1534,58 @@ fn next_upload_id() -> String {
     let ticket = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let nanos = fastant::Instant::now().elapsed().as_nanos();
     format!("{}-{nanos:x}-{ticket}", std::process::id())
+}
+
+fn cache_report(root: PathBuf, prefix: &str, evict: bool) -> std::io::Result<serde_json::Value> {
+    let mut page = ListingPage {
+        prefix,
+        after: "",
+        group: false,
+        limit: usize::MAX,
+        entries: Vec::new(),
+    };
+    page.visit(&root, "")?;
+    let mut objects = BTreeMap::new();
+    let mut before = 0;
+    let mut after = 0;
+    for entry in page.entries {
+        let key = entry.key();
+        let file = std::fs::File::open(root.join(key))?;
+        let present = page_cache::resident_pages(&file)?;
+        let remaining = if evict {
+            page_cache::evict(&file)?;
+            page_cache::resident_pages(&file)?
+        } else {
+            present
+        };
+        before += present;
+        after += remaining;
+        objects.insert(
+            key.to_owned(),
+            serde_json::json!({
+                "resident_pages_before": present,
+                "resident_pages_after": remaining,
+            }),
+        );
+    }
+    Ok(serde_json::json!({
+        "prefix": prefix,
+        "eviction_requested": evict,
+        "resident_pages_before": before,
+        "resident_pages_after": after,
+        "objects": objects,
+    }))
+}
+
+fn json_response(body: Vec<u8>) -> Handled {
+    let length = body.len() as u64;
+    let response = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CONTENT_LENGTH, length)
+        .body(full(Bytes::from(body)))
+        .expect("valid response");
+    Handled::plain(response, length, length)
 }
 
 fn valid_object_key(key: &str) -> bool {
@@ -2922,6 +3022,52 @@ mod serve_tests {
         assert!(rest.starts_with("HTTP/1.1 200 "), "{rest}");
         assert!(rest.contains("HTTP/1.1 206 "), "{rest}");
         assert!(rest.ends_with("\r\n\r\n2345"), "{rest}");
+    }
+
+    #[tokio::test]
+    async fn attempt_stats_and_cache_observations_keep_object_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let (endpoint, stats) = start(dir.path(), ReadFaults::default()).await;
+        write_file(dir.path(), "source/data", b"12345678").await;
+        let first = request(
+            &endpoint,
+            "GET",
+            "/goose/source/data",
+            &[("Range", "bytes=0-3"), ("x-goose-attempt", "first")],
+        )
+        .await;
+        assert_eq!(first.body, b"1234");
+        let second = request(
+            &endpoint,
+            "GET",
+            "/goose/source/data",
+            &[("x-goose-attempt", "second")],
+        )
+        .await;
+        assert_eq!(second.body, b"12345678");
+
+        let cache = request(&endpoint, "GET", "/__cache?prefix=source/", &[]).await;
+        let observed: serde_json::Value = serde_json::from_slice(&cache.body).unwrap();
+        assert_eq!(cache.status, 200);
+        assert!(
+            observed["objects"]["source/data"]["resident_pages_before"]
+                .as_u64()
+                .is_some()
+        );
+        let query = request(
+            &endpoint,
+            "GET",
+            "/__stats?prefix=source/&attempt=first",
+            &[],
+        )
+        .await;
+        let selected: serde_json::Value = serde_json::from_slice(&query.body).unwrap();
+        assert_eq!(selected["by_request_type"]["range"]["requests"], 1);
+        assert_eq!(selected["by_request_type"]["get"]["requests"], 0);
+        assert_eq!(selected["server"]["bytes_sent"], 12);
+        let total = stats.snapshot(None);
+        assert_eq!(total["by_prefix"]["requests"], 2);
+        assert_eq!(total["by_attempt"]["second"]["requests"], 1);
     }
 
     #[tokio::test]
