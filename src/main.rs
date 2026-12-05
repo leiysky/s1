@@ -24,6 +24,8 @@ use s1::ReadFaults;
 use s1::Stats;
 use s1::serve_until;
 
+mod bench;
+
 struct Args {
     bucket: String,
     root: PathBuf,
@@ -99,6 +101,15 @@ fn parse_args() -> Result<Args, String> {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    if std::env::args().nth(1).as_deref() == Some("bench") {
+        return match bench::run(std::env::args().skip(2)) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let args = match parse_args() {
         Ok(args) => args,
         Err(error) => {
@@ -155,7 +166,7 @@ async fn main() -> ExitCode {
         "s1 serving s3://{} from {} on http://{} (stats at /__stats)",
         config.bucket,
         config.root.display(),
-        args.address
+        listener.local_addr().expect("bound listener address")
     );
     let stats = Arc::new(Stats::new());
     if let Err(error) = serve_until(config, listener, stats, shutdown).await {

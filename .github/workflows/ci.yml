@@ -18,3 +18,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - run: cargo +stable test --locked
       - run: cargo +stable test --locked --features hyper
+      - name: Object service microbenchmark
+        if: runner.os == 'Linux'
+        run: |
+          cargo +stable run --release --locked -- bench --root "$RUNNER_TEMP" --quick > "$RUNNER_TEMP/s1-bench.json"
+          cat "$RUNNER_TEMP/s1-bench.json"
+          jq -e '.small_ranges_pass == true' "$RUNNER_TEMP/s1-bench.json"

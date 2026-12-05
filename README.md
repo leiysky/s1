@@ -93,8 +93,54 @@ touches those is listed in `CHANGELOG.md` under the field or behaviour it affect
 Pin a tag, never a branch: a benchmark result is only reproducible if the service
 it ran against is.
 
+When the backing filesystem reports that it is full, s1 returns HTTP 507 with XML code `InsufficientStorage` and the operating system error message.
+
 ## Licence
 
 Apache-2.0.
 
-When the backing filesystem reports that it is full, s1 returns HTTP 507 with XML code `InsufficientStorage` and the operating system error message.
+## Measure the service on your machine
+
+Run `s1 bench --root /path/to/test-filesystem` on an otherwise idle machine. It
+creates a temporary 1 GiB fixture and 100,000 listing keys under that directory,
+starts a loopback s1 process and emits JSON. The report compares full GET, 4 MiB
+Range at 8, 16 and 32 concurrent requests, and PUT with the same filesystem
+workloads. It also reports paged LIST time and the first HEAD of a sparse 16 GB
+file. Linux reports process CPU for hot GET and verifies zero resident pages
+before each cold GET comparison.
+
+`--check` fails if the measured workload misses the acceptance thresholds.
+`--quick` uses a 64 MiB fixture and 1,000 keys. With `--quick --check`, the exit
+status checks the 80% filesystem ratios and the small Range latency limit.
+
+Both modes measure 100 serial 8 KiB and 64 KiB Range reads per size after one
+warm-up on a persistent loopback connection. The report gives p50 and p99 in
+microseconds for the complete HTTP request and for pread at matching offsets
+in the same hot file. Either HTTP median above 1 ms fails the small Range check.
+Linux also reports client CPU core-seconds per GB for hot GET and each 4 MiB
+Range width and connection mode.
+
+### Data-host measurement
+
+On leiysky-PC (Linux x86-64), commit `996fa29` completed the full 1 GiB fixture run on 2026-12-05 with `s1 bench --root DIR --check`. Overall acceptance failed. Rates use decimal GB/s.
+
+| Operation | Observed | Target |
+| --- | ---: | ---: |
+| First HEAD on a 16 GB file | 0.623 ms | ≤ 1 ms |
+| Cold GET, both files verified at zero resident pages | 0.602 GB/s, 59.6% of raw | ≥ 90% of raw |
+| Hot GET | 5.017 GB/s, 46.3% of raw | ≥ 5 GB/s or ≥ 80% of raw |
+| Server CPU per GB of hot GET | 0.106 core·s | ≤ 0.100 core·s |
+| 4 MiB Range, 8 / 16 / 32 concurrent clients | 12.96 / 14.90 / 15.69 GB/s | ≥ 80% of raw at each width |
+| Range throughput relative to raw, same widths | 39.4% / 41.2% / 46.3% | ≥ 80% |
+| PUT | 1.133 GB/s | ≥ 1.5 GB/s |
+| Paginated listing of 100,000 keys | 0.475 s | ≤ 1 s |
+
+The Range client opens one TCP connection for each request. Cold GET and raw cold read each use one sample from separate inodes. These conditions matter when comparing with pooled clients or a different filesystem.
+
+The current benchmark also runs a persistent HTTP/1.1 connection per Range worker and reports both connection modes. Only pooled Range rows count toward acceptance. The JSON field `pooled_ranges_pass` compares all measured pooled widths with the 80% target.
+
+On the same host at commit `00044fd`, hot GET reached 56.2% of raw throughput.
+Pooled 4 MiB Range reached 54.2%, 54.2% and 55.4% at 8, 16 and 32 lanes.
+The complete `--check` returned 1. Both small Range checks passed. At 8 KiB,
+HTTP p50 was 460 µs and pread p50 was 4 µs. At 64 KiB they were 433 µs and
+12 µs. These are end-to-end latencies on a persistent loopback connection.
