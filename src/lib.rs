@@ -1505,7 +1505,8 @@ fn copy_parts(
                 "a part other than the last is smaller than the minimum",
             )));
         }
-        copy_part(&mut input, &mut output).map_err(|error| Box::new(io_error_handled(&error)))?;
+        copy_part(&mut input, &mut output, index == 0)
+            .map_err(|error| Box::new(io_error_handled(&error)))?;
     }
     output
         .metadata()
@@ -1513,11 +1514,22 @@ fn copy_parts(
 }
 
 #[cfg(target_vendor = "apple")]
-fn copy_part(input: &mut std::fs::File, output: &mut std::fs::File) -> std::io::Result<()> {
+fn copy_part(
+    input: &mut std::fs::File,
+    output: &mut std::fs::File,
+    first: bool,
+) -> std::io::Result<()> {
+    use std::io::{Seek as _, SeekFrom};
     use std::os::fd::AsRawFd as _;
 
-    // Both descriptors are valid. COPYFILE_DATA copies only data and uses the
-    // current write offset, which already points past the preceding parts.
+    if !first {
+        // fcopyfile is a whole-file copy. Append subsequent parts without letting
+        // it truncate the already assembled bytes.
+        output.seek(SeekFrom::End(0))?;
+        return std::io::copy(input, output).map(|_| ());
+    }
+
+    // Both descriptors are valid and the destination is an empty staged file.
     let status = unsafe {
         libc::fcopyfile(
             input.as_raw_fd(),
@@ -1534,7 +1546,11 @@ fn copy_part(input: &mut std::fs::File, output: &mut std::fs::File) -> std::io::
 }
 
 #[cfg(not(target_vendor = "apple"))]
-fn copy_part(input: &mut std::fs::File, output: &mut std::fs::File) -> std::io::Result<()> {
+fn copy_part(
+    input: &mut std::fs::File,
+    output: &mut std::fs::File,
+    _first: bool,
+) -> std::io::Result<()> {
     // File-to-file std::io::copy uses copy_file_range on Linux where supported.
     std::io::copy(input, output).map(|_| ())
 }
