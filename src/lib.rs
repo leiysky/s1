@@ -206,13 +206,9 @@ pub const MAX_PART_NUMBER: u32 = 10_000;
 struct Server {
     config: Config,
     stats: Arc<Stats>,
-    /// The tag each object was written with, so a read reports the same value the write
-    /// did. The first read of an object placed from outside the server records one too.
-    etags: std::sync::Mutex<BTreeMap<String, String>>,
-    /// One lock per key, held while a write decides whether it may replace the object.
-    /// A conditional write compares the current state and renames inside this lock, so
-    /// two requests racing for one key cannot both succeed.
-    key_locks: std::sync::Mutex<BTreeMap<String, Arc<std::sync::Mutex<()>>>>,
+    // Serialize replacement and deletion with If-Match. A fixed set of locks keeps
+    // memory bounded as benchmarks create and remove new keys.
+    key_locks: [std::sync::Mutex<()>; 256],
 }
 
 pub async fn serve(
@@ -220,40 +216,96 @@ pub async fn serve(
     listener: TcpListener,
     stats: Arc<Stats>,
 ) -> std::io::Result<()> {
-    // A completion that was interrupted (process killed mid-assembly) leaves its staging
-    // directory claimed and its temporary file behind; neither can be finished now, so
-    // they are cleared before serving.
-    clear_abandoned(&config.root);
+    serve_until(config, listener, stats, std::future::pending()).await
+}
 
+/// Stop accepting connections when shutdown resolves, drain active requests, then
+/// synchronize the data root. Ordinary requests leave writeback to the filesystem.
+pub async fn serve_until(
+    config: Config,
+    listener: TcpListener,
+    stats: Arc<Stats>,
+    shutdown: impl Future<Output = ()>,
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(&config.root)?;
+    clear_abandoned(&config.root);
     let server = Arc::new(Server {
         config,
         stats,
-        etags: std::sync::Mutex::default(),
-        key_locks: std::sync::Mutex::default(),
+        key_locks: std::array::from_fn(|_| std::sync::Mutex::new(())),
     });
-    loop {
-        let (stream, _peer) = listener.accept().await?;
-        let budget = server.config.faults.short_read_bytes;
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let mut connections = tokio::task::JoinSet::new();
+    tokio::pin!(shutdown);
+    let accept_result = loop {
+        tokio::select! {
+            biased;
+            () = &mut shutdown => break Ok(()),
+            Some(_) = connections.join_next(), if !connections.is_empty() => {}
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _peer)) => {
+                    let server = Arc::clone(&server);
+                    let stopped = stopped.clone();
+                    connections.spawn(async move {
+                        let budget = server.config.faults.short_read_bytes;
+                        if budget == 0 {
+                            serve_connection(TokioIo::new(stream), server, stopped).await;
+                        } else {
+                            serve_connection(TruncatingIo::new(stream, budget), server, stopped).await;
+                        }
+                    });
+                }
+                Err(error) => break Err(error),
+            },
+        }
+    };
+    drop(listener);
+    stop.send_replace(true);
+    while connections.join_next().await.is_some() {}
+    let flush_result = sync_data_root(&server.config.root);
+    accept_result.and(flush_result)
+}
+
+async fn serve_connection(
+    io: impl hyper::rt::Read + hyper::rt::Write + Unpin,
+    server: Arc<Server>,
+    mut stopped: tokio::sync::watch::Receiver<bool>,
+) {
+    let service = service_fn(move |request| {
         let server = Arc::clone(&server);
-        tokio::spawn(async move {
-            let service = service_fn(move |request| {
-                let server = Arc::clone(&server);
-                async move { server.handle(request).await }
-            });
-            let builder = hyper::server::conn::http1::Builder::new();
-            if budget > 0 {
-                // Truncation has to happen at the socket: a body that stops short inside
-                // hyper is converted into a connection abort before any byte is sent.
-                let _ = builder
-                    .serve_connection(TruncatingIo::new(stream, budget), service)
-                    .await;
-            } else {
-                let _ = builder
-                    .serve_connection(TokioIo::new(stream), service)
-                    .await;
-            }
-        });
+        async move { server.handle(request).await }
+    });
+    let builder = hyper::server::conn::http1::Builder::new();
+    let connection = builder.serve_connection(io, service);
+    tokio::pin!(connection);
+    tokio::select! {
+        biased;
+        () = async { let _ = stopped.wait_for(|stop| *stop).await; } => {
+            connection.as_mut().graceful_shutdown();
+            let _ = connection.await;
+        }
+        _ = &mut connection => {}
     }
+}
+
+#[cfg(target_os = "linux")]
+fn sync_data_root(root: &std::path::Path) -> std::io::Result<()> {
+    let directory = std::fs::File::open(root)?;
+    rustix::fs::syncfs(&directory).map_err(Into::into)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn sync_data_root(root: &std::path::Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            sync_data_root(&entry.path())?;
+        } else if kind.is_file() {
+            std::fs::File::open(entry.path())?.sync_all()?;
+        }
+    }
+    std::fs::File::open(root)?.sync_all()
 }
 
 /// Passes traffic through, but stops writing a response body after a fixed number of
@@ -477,8 +529,8 @@ impl Server {
     }
 
     /// Creates or replaces an object. The body streams to a temporary file next to the
-    /// target; the decision to publish it, and the rename, happen under the key's lock,
-    /// so a conditional write that loses the race never becomes visible.
+    /// target. A conditional create publishes only to a free name. A conditional
+    /// replacement compares the current version and publishes under the key lock.
     async fn put_object(
         &self,
         request_path: &str,
@@ -525,7 +577,7 @@ impl Server {
             return io_error_handled(&error);
         }
         let temporary = parent.join(format!(".tmp-{}", next_temporary_name()));
-        let (written, tag, write_injected) = match write_body_to(
+        let (written, metadata, write_injected) = match write_body_to(
             body,
             &temporary,
             self.config.faults.put_fail_after_bytes,
@@ -546,42 +598,44 @@ impl Server {
             }
         };
 
-        // Publish, or answer 412 without touching the object that is already there.
-        let lock = self.key_lock(&key);
-        let outcome = {
-            let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            // Compare against what a read would report for the object in place; an empty
-            // tag means there is no object there.
-            let existing = match std::fs::metadata(&path) {
-                Ok(_) => Some(self.etag_for(&key, &path)),
-                Err(_) => None,
-            };
-            let allowed = match (&if_none_match, &if_match) {
-                // `If-None-Match: *` means "only if nothing is there".
-                (Some(_), _) => existing.is_none(),
-                (None, Some(expected)) => existing.as_deref() == Some(expected.as_str()),
-                (None, None) => true,
-            };
-            if allowed {
-                match std::fs::rename(&temporary, &path) {
-                    Ok(()) => {
-                        // Recorded inside the lock, so the tag cannot belong to a version
-                        // other than the one that is visible.
-                        self.set_etag(&key, &tag);
-                        Some(tag.clone())
-                    }
+        let published = if if_none_match.is_some() {
+            match create_object(&temporary, &path) {
+                Ok(()) => Ok(true),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+                Err(error) => Err(error),
+            }
+        } else {
+            let _guard = self.key_lock(&key);
+            let allowed = match if_match.as_deref() {
+                Some(expected) => match std::fs::metadata(&path) {
+                    Ok(current) => current.is_file() && metadata_tag(&current) == expected,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
                     Err(error) => {
                         let _ = std::fs::remove_file(&temporary);
                         return io_error_handled(&error);
                     }
-                }
+                },
+                None => true,
+            };
+            if allowed {
+                std::fs::rename(&temporary, &path).map(|()| true)
             } else {
+                Ok(false)
+            }
+        };
+        let published = match published {
+            Ok(true) => true,
+            Ok(false) => {
                 let _ = std::fs::remove_file(&temporary);
-                None
+                false
+            }
+            Err(error) => {
+                let _ = std::fs::remove_file(&temporary);
+                return io_error_handled(&error);
             }
         };
 
-        let Some(etag) = outcome else {
+        if !published {
             let response = Response::builder()
                 .status(StatusCode::PRECONDITION_FAILED)
                 .header(hyper::header::CONTENT_LENGTH, 0)
@@ -600,7 +654,7 @@ impl Server {
 
         let response = Response::builder()
             .status(StatusCode::OK)
-            .header(hyper::header::ETAG, &etag)
+            .header(hyper::header::ETAG, metadata_tag(&metadata))
             .header(hyper::header::CONTENT_LENGTH, 0)
             .body(full(Bytes::new()))
             .expect("valid response");
@@ -683,10 +737,12 @@ impl Server {
         if tokio::fs::metadata(&staging).await.is_err() {
             return error_handled(StatusCode::NOT_FOUND, "NoSuchUpload", "no such upload");
         }
-        let part = staging.join("parts").join(format!("{number:05}"));
-        let (written, tag, waited) = match write_body_to(
+        let parts = staging.join("parts");
+        let part = parts.join(format!("{number:05}"));
+        let temporary = parts.join(format!(".tmp-{}", next_temporary_name()));
+        let (written, metadata, waited) = match write_body_to(
             body,
-            &part,
+            &temporary,
             self.config.faults.put_fail_after_bytes,
             self.config.faults.write_bytes_per_second,
         )
@@ -703,14 +759,13 @@ impl Server {
                 return handled;
             }
         };
-        // The tag is recorded beside the part, so a completion can check the caller's
-        // list against what was really received even after a restart.
-        if let Err(error) = tokio::fs::write(part.with_extension("etag"), &tag).await {
+        if let Err(error) = tokio::fs::rename(&temporary, &part).await {
+            let _ = tokio::fs::remove_file(&temporary).await;
             return io_error_handled(&error);
         }
         let response = Response::builder()
             .status(StatusCode::OK)
-            .header(hyper::header::ETAG, &tag)
+            .header(hyper::header::ETAG, metadata_tag(&metadata))
             .header(hyper::header::CONTENT_LENGTH, 0)
             .body(full(Bytes::new()))
             .expect("valid response");
@@ -770,41 +825,6 @@ impl Server {
                 "parts must be listed in increasing order",
             );
         }
-        let numbers: Vec<u32> = listed.iter().map(|(number, _)| *number).collect();
-
-        // Every listed tag must be the tag its part was received with: a part re-uploaded
-        // after the caller read the list must not be assembled silently.
-        for (number, expected) in &listed {
-            let tag_path = staging.join("parts").join(format!("{number:05}.etag"));
-            let recorded = tokio::fs::read_to_string(&tag_path)
-                .await
-                .unwrap_or_default();
-            if recorded.trim().is_empty() || recorded.trim() != expected.trim() {
-                return error_handled(
-                    StatusCode::BAD_REQUEST,
-                    "InvalidPart",
-                    "a part tag does not match what was received",
-                );
-            }
-        }
-
-        // Every part but the last must be large enough; otherwise a caller only finds
-        // out when it talks to a real store.
-        for number in &numbers[..numbers.len() - 1] {
-            let part = staging.join("parts").join(format!("{number:05}"));
-            let size = tokio::fs::metadata(&part)
-                .await
-                .map(|metadata| metadata.len())
-                .unwrap_or(0);
-            if size < self.config.min_part_size {
-                return error_handled(
-                    StatusCode::BAD_REQUEST,
-                    "EntityTooSmall",
-                    "a part other than the last is smaller than the minimum",
-                );
-            }
-        }
-
         let Some(parent) = path.parent() else {
             return error_handled(
                 StatusCode::BAD_REQUEST,
@@ -813,40 +833,36 @@ impl Server {
             );
         };
         let temporary = parent.join(format!(".tmp-{}", next_temporary_name()));
-        let assembled = match assemble_parts(&staging, &numbers, &temporary).await {
-            Ok(assembled) => assembled,
-            Err(handled) => return *handled,
-        };
+        let metadata =
+            match assemble_parts(&staging, &listed, &temporary, self.config.min_part_size).await {
+                Ok(metadata) => metadata,
+                Err(handled) => return *handled,
+            };
 
-        let lock = self.key_lock(&key);
-        let mut tag = None;
-        {
-            let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            // Claim the upload: the first completion to rename the staging directory wins,
-            // and a second one finds nothing to claim and is refused.
-            let claimed = staging.with_extension("claimed");
-            match std::fs::rename(&staging, &claimed) {
-                Ok(()) => {
-                    if let Err(error) = std::fs::rename(&temporary, &path) {
-                        let _ = std::fs::remove_file(&temporary);
-                        return io_error_handled(&error);
-                    }
-                    self.set_etag(&key, &assembled.1);
-                    tag = Some(assembled.1.clone());
-                    let _ = std::fs::remove_dir_all(&claimed);
-                }
-                Err(_) => {
-                    let _ = std::fs::remove_file(&temporary);
-                }
+        let claimed = staging.with_extension("claimed");
+        let published = {
+            let _guard = self.key_lock(&key);
+            std::fs::rename(&staging, &claimed).map(|()| std::fs::rename(&temporary, &path))
+        };
+        match published {
+            Ok(Ok(())) => {
+                let _ = tokio::fs::remove_dir_all(&claimed).await;
+            }
+            Ok(Err(error)) => {
+                let _ = tokio::fs::remove_file(&temporary).await;
+                let _ = tokio::fs::remove_dir_all(&claimed).await;
+                return io_error_handled(&error);
+            }
+            Err(_) => {
+                let _ = tokio::fs::remove_file(&temporary).await;
+                return error_handled(
+                    StatusCode::NOT_FOUND,
+                    "NoSuchUpload",
+                    "the upload is finished",
+                );
             }
         }
-        let Some(tag) = tag else {
-            return error_handled(
-                StatusCode::NOT_FOUND,
-                "NoSuchUpload",
-                "the upload is finished",
-            );
-        };
+        let tag = metadata_tag(&metadata);
 
         let body = format!(
             r#"<?xml version="1.0" encoding="UTF-8"?><CompleteMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Key>{}</Key><ETag>{}</ETag></CompleteMultipartUploadResult>"#,
@@ -981,9 +997,8 @@ impl Server {
         for key in &keys {
             // The same key lock a write uses, so a delete cannot interleave with a
             // conditional write to that key.
-            let lock = self.key_lock(key);
             {
-                let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let _guard = self.key_lock(key);
                 let path =
                     self.config
                         .root
@@ -992,13 +1007,8 @@ impl Server {
                             acc
                         }));
                 match std::fs::remove_file(&path) {
-                    Ok(()) => {
-                        removed += 1;
-                        self.set_etag(key, "");
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        self.set_etag(key, "");
-                    }
+                    Ok(()) => removed += 1,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                     Err(error) => return io_error_handled(&error),
                 }
             }
@@ -1033,13 +1043,10 @@ impl Server {
             Err(handled) => return *handled,
         };
         let injected = self.inject_latency().await;
-        let lock = self.key_lock(&key);
         {
-            let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let _guard = self.key_lock(&key);
             match std::fs::remove_file(&path) {
-                Ok(()) => {
-                    self.set_etag(&key, "");
-                }
+                Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return io_error_handled(&error),
             }
@@ -1055,49 +1062,11 @@ impl Server {
         handled
     }
 
-    /// The tag for `key`, reading the object once if it was placed from outside the
-    /// server, so a caller sees a stable value for the object it is looking at.
-    fn etag_for(&self, key: &str, path: &std::path::Path) -> String {
-        if let Some(tag) = self.etag_of_key(key) {
-            return tag;
-        }
-        let Ok(metadata) = std::fs::metadata(path) else {
-            return String::new();
-        };
-        let tag = tag_of_path(path, &metadata);
-        self.set_etag(key, &tag);
-        tag
-    }
-
-    fn etag_of_key(&self, key: &str) -> Option<String> {
-        self.etags
+    fn key_lock(&self, key: &str) -> std::sync::MutexGuard<'_, ()> {
+        let index = hashcrew::xxhash::xxh3_64(key.as_bytes()) as usize % self.key_locks.len();
+        self.key_locks[index]
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(key)
-            .filter(|tag| !tag.is_empty())
-            .cloned()
-    }
-
-    fn set_etag(&self, key: &str, tag: &str) {
-        let mut etags = self
-            .etags
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if tag.is_empty() {
-            etags.remove(key);
-        } else {
-            etags.insert(key.to_owned(), tag.to_owned());
-        }
-    }
-
-    /// The lock for one key, created on first use. A poisoned lock is recovered: the
-    /// critical section only renames, so nothing is left half written.
-    fn key_lock(&self, key: &str) -> Arc<std::sync::Mutex<()>> {
-        let mut locks = self
-            .key_locks
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        Arc::clone(locks.entry(key.to_owned()).or_default())
     }
 
     fn stats_response(&self, query: &str) -> Handled {
@@ -1162,7 +1131,7 @@ impl Server {
                 let response = Response::builder()
                     .status(StatusCode::OK)
                     .header(hyper::header::CONTENT_LENGTH, metadata.len())
-                    .header(hyper::header::ETAG, self.etag_for(&key, &path))
+                    .header(hyper::header::ETAG, metadata_tag(&metadata))
                     .body(full(Bytes::new()))
                     .expect("valid response");
                 Handled {
@@ -1257,12 +1226,11 @@ impl Server {
             // deserialises the response insists on them, so they are always sent.
             body.push_str(&format!(
                 "<Contents><Key>{}</Key><Size>{}</Size><LastModified>{}</LastModified>\
-                 <ETag>&quot;{}-{}&quot;</ETag><StorageClass>STANDARD</StorageClass></Contents>",
+                 <ETag>{}</ETag><StorageClass>STANDARD</StorageClass></Contents>",
                 escape(&entry.key),
                 entry.size,
                 iso8601(entry.modified),
-                entry.size,
-                entry.modified.as_nanos(),
+                escape(&entry.tag),
             ));
         }
         body.push_str("</ListBucketResult>");
@@ -1312,6 +1280,9 @@ impl Server {
                 );
             }
         };
+        if !metadata.is_file() {
+            return error_handled(StatusCode::NOT_FOUND, "NoSuchKey", "no such key");
+        }
         let length = metadata.len();
         let injected_started = fastant::Instant::now();
         if self.config.faults.delay_ms > 0 {
@@ -1356,7 +1327,7 @@ impl Server {
             .status(status)
             .header(hyper::header::CONTENT_LENGTH, body_len)
             .header(hyper::header::ACCEPT_RANGES, "bytes")
-            .header(hyper::header::ETAG, self.etag_for(&key, &path));
+            .header(hyper::header::ETAG, metadata_tag(&metadata));
         if status == StatusCode::PARTIAL_CONTENT {
             builder = builder.header(
                 hyper::header::CONTENT_RANGE,
@@ -1409,7 +1380,8 @@ async fn write_body_to(
     temporary: &std::path::Path,
     fail_after_bytes: u64,
     bytes_per_second: u64,
-) -> Result<(u64, String, std::time::Duration), (Box<Handled>, u64, std::time::Duration)> {
+) -> Result<(u64, std::fs::Metadata, std::time::Duration), (Box<Handled>, u64, std::time::Duration)>
+{
     use http_body_util::BodyExt as _;
 
     let mut injected = std::time::Duration::ZERO;
@@ -1418,9 +1390,6 @@ async fn write_body_to(
         Err(error) => return Err((Box::new(io_error_handled(&error)), 0, injected)),
     };
     let mut written = 0_u64;
-    // The tag is a hash of the bytes as they arrive, so two writes of the same length
-    // still differ: a length and a modification time do not.
-    let mut tag = ContentTag::new();
     while let Some(frame) = body.frame().await {
         let frame = match frame {
             Ok(frame) => frame,
@@ -1446,7 +1415,6 @@ async fn write_body_to(
             return Err((Box::new(io_error_handled(&error)), written, injected));
         }
         written += chunk.len() as u64;
-        tag.update(chunk);
         // A rate limit on the write side, paced per chunk so the wait is spread over the
         // upload rather than applied once at the end.
         if bytes_per_second > 0 {
@@ -1470,38 +1438,22 @@ async fn write_body_to(
             ));
         }
     }
-    if let Err(error) = file.sync_all().await {
-        let _ = tokio::fs::remove_file(temporary).await;
-        return Err((Box::new(io_error_handled(&error)), written, injected));
-    }
-    Ok((written, tag.finish(), injected))
+    let metadata = match finish_file(&mut file).await {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            let _ = tokio::fs::remove_file(temporary).await;
+            return Err((Box::new(io_error_handled(&error)), written, injected));
+        }
+    };
+    Ok((written, metadata, injected))
 }
 
-/// A 128-bit content tag, accumulated as bytes stream past. FNV-1a is enough here: the
-/// tag only has to tell one version of an object from another, and it costs one pass
-/// over bytes already in hand.
-struct ContentTag(u128);
+/// Flush Tokio's pending writes before publishing. The OS can write them back later.
+async fn finish_file(file: &mut tokio::fs::File) -> std::io::Result<std::fs::Metadata> {
+    use tokio::io::AsyncWriteExt as _;
 
-impl ContentTag {
-    const OFFSET: u128 = 0x6c62272e07bb014262b821756295c58d;
-    const PRIME: u128 = 0x0000000001000000000000000000013b;
-
-    fn new() -> Self {
-        Self(Self::OFFSET)
-    }
-
-    fn update(&mut self, bytes: &[u8]) {
-        let mut hash = self.0;
-        for byte in bytes {
-            hash ^= u128::from(*byte);
-            hash = hash.wrapping_mul(Self::PRIME);
-        }
-        self.0 = hash;
-    }
-
-    fn finish(&self) -> String {
-        format!("\"{:032x}\"", self.0)
-    }
+    file.flush().await?;
+    file.metadata().await
 }
 
 /// How many keys one page of a listing holds, as S3's default is.
@@ -1512,6 +1464,7 @@ struct Listed {
     key: String,
     size: u64,
     modified: std::time::Duration,
+    tag: String,
 }
 
 /// `2006-01-02T15:04:05.000Z`, the form a listing uses for `LastModified`.
@@ -1658,67 +1611,75 @@ fn text_between(haystack: &str, opening: &str, closing: &str) -> Option<String> 
     Some(haystack[start..end].to_owned())
 }
 
-/// Copies the listed parts, in order, into `temporary`, returning the length and the
-/// content tag of the assembled object.
+/// Validates and copies each part through the same file handle. An upload that
+/// replaces a part while completion is in flight cannot change the bytes being copied.
 async fn assemble_parts(
     staging: &std::path::Path,
-    numbers: &[u32],
+    parts: &[(u32, String)],
     temporary: &std::path::Path,
-) -> Result<(u64, String), Box<Handled>> {
-    use tokio::io::AsyncWriteExt as _;
-
-    let mut output = match tokio::fs::File::create(temporary).await {
-        Ok(file) => file,
-        Err(error) => return Err(Box::new(io_error_handled(&error))),
-    };
-    let mut tag = ContentTag::new();
-    let mut total = 0_u64;
-    for number in numbers {
-        let part = staging.join("parts").join(format!("{number:05}"));
-        let mut input = match tokio::fs::File::open(&part).await {
-            Ok(file) => file,
-            Err(_) => {
-                let _ = tokio::fs::remove_file(temporary).await;
-                // A part that is gone because the upload was finished or aborted by
-                // another request is not a bad part: the upload itself is gone.
-                return Err(Box::new(if std::fs::metadata(staging).is_err() {
-                    error_handled(
-                        StatusCode::NOT_FOUND,
-                        "NoSuchUpload",
-                        "the upload is finished",
-                    )
-                } else {
-                    error_handled(
-                        StatusCode::BAD_REQUEST,
-                        "InvalidPart",
-                        "a listed part was never uploaded",
-                    )
-                }));
-            }
-        };
-        let mut buffer = vec![0_u8; 1024 * 1024];
-        loop {
-            let count = match tokio::io::AsyncReadExt::read(&mut input, &mut buffer).await {
-                Ok(0) => break,
-                Ok(count) => count,
-                Err(error) => {
-                    let _ = tokio::fs::remove_file(temporary).await;
-                    return Err(Box::new(io_error_handled(&error)));
-                }
-            };
-            if let Err(error) = output.write_all(&buffer[..count]).await {
-                let _ = tokio::fs::remove_file(temporary).await;
-                return Err(Box::new(io_error_handled(&error)));
-            }
-            tag.update(&buffer[..count]);
-            total += count as u64;
-        }
-    }
-    if let Err(error) = output.sync_all().await {
+    min_part_size: u64,
+) -> Result<std::fs::Metadata, Box<Handled>> {
+    let mut output = tokio::fs::File::create(temporary)
+        .await
+        .map_err(|error| Box::new(io_error_handled(&error)))?;
+    let result = copy_parts(staging, parts, &mut output, min_part_size).await;
+    if result.is_err() {
+        drop(output);
         let _ = tokio::fs::remove_file(temporary).await;
-        return Err(Box::new(io_error_handled(&error)));
     }
-    Ok((total, tag.finish()))
+    result
+}
+
+async fn copy_parts(
+    staging: &std::path::Path,
+    parts: &[(u32, String)],
+    output: &mut tokio::fs::File,
+    min_part_size: u64,
+) -> Result<std::fs::Metadata, Box<Handled>> {
+    for (index, (number, expected)) in parts.iter().enumerate() {
+        let part = staging.join("parts").join(format!("{number:05}"));
+        let mut input = tokio::fs::File::open(&part).await.map_err(|error| {
+            Box::new(if error.kind() != std::io::ErrorKind::NotFound {
+                io_error_handled(&error)
+            } else if !staging.exists() {
+                error_handled(
+                    StatusCode::NOT_FOUND,
+                    "NoSuchUpload",
+                    "the upload is finished",
+                )
+            } else {
+                error_handled(
+                    StatusCode::BAD_REQUEST,
+                    "InvalidPart",
+                    "a listed part was never uploaded",
+                )
+            })
+        })?;
+        let metadata = input
+            .metadata()
+            .await
+            .map_err(|error| Box::new(io_error_handled(&error)))?;
+        if metadata_tag(&metadata) != expected.trim() {
+            return Err(Box::new(error_handled(
+                StatusCode::BAD_REQUEST,
+                "InvalidPart",
+                "a part tag does not match what was received",
+            )));
+        }
+        if index + 1 < parts.len() && metadata.len() < min_part_size {
+            return Err(Box::new(error_handled(
+                StatusCode::BAD_REQUEST,
+                "EntityTooSmall",
+                "a part other than the last is smaller than the minimum",
+            )));
+        }
+        tokio::io::copy(&mut input, output)
+            .await
+            .map_err(|error| Box::new(io_error_handled(&error)))?;
+    }
+    finish_file(output)
+        .await
+        .map_err(|error| Box::new(io_error_handled(&error)))
 }
 
 /// A name no other in-flight upload will pick.
@@ -1732,44 +1693,37 @@ fn next_temporary_name() -> String {
     format!("{}-{nanos}-{ticket}", std::process::id())
 }
 
-/// A tag for an object the server did not write, derived from a sample of its contents
-/// and its metadata rather than from the whole file.
-///
-/// Hashing a fixture in full costs a full read before the first request can be
-/// answered: a suffix range of sixty-four kilobytes on a sixteen-gigabyte file once took
-/// fifty-one seconds and the client gave up. Two small reads and the file's own length
-/// and modification time tell one version of a fixture from another, which is all a
-/// caller deciding whether to re-read needs. Objects written through the server always
-/// carry an exact content tag.
-fn tag_of_path(path: &std::path::Path, metadata: &std::fs::Metadata) -> String {
-    use std::io::Read as _;
-    use std::io::Seek as _;
+/// Tag the file version using the device, inode, length and nanosecond mtime.
+fn metadata_tag(metadata: &std::fs::Metadata) -> String {
+    use std::os::unix::fs::MetadataExt as _;
 
-    const SAMPLE: u64 = 64 * 1024;
-    let mut tag = ContentTag::new();
-    tag.update(&metadata.len().to_le_bytes());
-    if let Some(modified) = metadata
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+    let mut identity = [0; 40];
+    identity[..8].copy_from_slice(&metadata.dev().to_le_bytes());
+    identity[8..16].copy_from_slice(&metadata.ino().to_le_bytes());
+    identity[16..24].copy_from_slice(&metadata.len().to_le_bytes());
+    identity[24..32].copy_from_slice(&metadata.mtime().to_le_bytes());
+    identity[32..].copy_from_slice(&metadata.mtime_nsec().to_le_bytes());
+    format!(r#""{:032x}""#, hashcrew::xxhash::xxh3_128(&identity))
+}
+
+/// Publish a complete file atomically without replacing an existing name.
+fn create_object(temporary: &std::path::Path, path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
     {
-        tag.update(&modified.as_nanos().to_le_bytes());
-    }
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return String::new();
-    };
-    let mut buffer = vec![0_u8; SAMPLE as usize];
-    if let Ok(count) = file.read(&mut buffer) {
-        tag.update(&buffer[..count]);
-    }
-    // The tail catches an edit that leaves the beginning and the length alone.
-    let len = metadata.len();
-    if len > 2 * SAMPLE && file.seek(std::io::SeekFrom::End(-(SAMPLE as i64))).is_ok() {
-        if let Ok(count) = file.read(&mut buffer) {
-            tag.update(&buffer[..count]);
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        match renameat_with(CWD, temporary, CWD, path, RenameFlags::NOREPLACE) {
+            Ok(()) => return Ok(()),
+            Err(
+                rustix::io::Errno::NOSYS | rustix::io::Errno::NOTSUP | rustix::io::Errno::INVAL,
+            ) => {}
+            Err(error) => return Err(error.into()),
         }
     }
-    tag.finish()
+    // Older filesystems may not implement no-replace rename. Linking the staged file
+    // to a new name also fails atomically if the destination exists.
+    std::fs::hard_link(temporary, path)?;
+    let _ = std::fs::remove_file(temporary);
+    Ok(())
 }
 
 /// Streams `len` bytes of `file` as a response body, reading one chunk at a time so a
@@ -1910,17 +1864,19 @@ fn collect<'a>(
             if !key.starts_with(prefix) {
                 continue;
             }
-            let metadata = entry.metadata().await.ok();
-            let size = metadata.as_ref().map(|meta| meta.len()).unwrap_or(0);
+            let Ok(metadata) = entry.metadata().await else {
+                continue;
+            };
             let modified = metadata
-                .as_ref()
-                .and_then(|meta| meta.modified().ok())
+                .modified()
+                .ok()
                 .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
                 .unwrap_or_default();
             out.push(Listed {
                 key,
-                size,
+                size: metadata.len(),
                 modified,
+                tag: metadata_tag(&metadata),
             });
         }
     })
@@ -3029,8 +2985,8 @@ mod serve_tests {
         let dir = tempfile::tempdir().unwrap();
         let (endpoint, _stats) = start(dir.path(), ReadFaults::default()).await;
 
-        // Same length, different content, back to back: a tag derived from length and
-        // modification time would not change here, and a stale If-Match would be let in.
+        // The replacement has a different inode even when its length and mtime
+        // match the old object on a filesystem with coarse timestamps.
         let first = request_with_body(
             &endpoint,
             "PUT",
@@ -3065,6 +3021,36 @@ mod serve_tests {
         )
         .await;
         assert_eq!(stale.status, 412);
+    }
+
+    #[tokio::test]
+    async fn placed_fixture_uses_one_tag_in_head_get_and_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let (endpoint, _stats) = start(dir.path(), ReadFaults::default()).await;
+        write_file(dir.path(), "placed", b"old data").await;
+        let original = request(&endpoint, "HEAD", "/goose/placed", &[]).await;
+
+        // External writers can replace a fixture without changing its length or mtime.
+        write_file(dir.path(), "replacement", b"new data").await;
+        let mtime = std::fs::metadata(dir.path().join("placed"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        let replacement = dir.path().join("replacement");
+        std::fs::File::open(&replacement)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        std::fs::rename(replacement, dir.path().join("placed")).unwrap();
+
+        let head = request(&endpoint, "HEAD", "/goose/placed", &[]).await;
+        assert_ne!(original.headers["etag"], head.headers["etag"]);
+        let get = request(&endpoint, "GET", "/goose/placed", &[]).await;
+        assert_eq!(get.headers["etag"], head.headers["etag"]);
+        assert_eq!(get.body, b"new data");
+        let listing = request(&endpoint, "GET", "/goose?list-type=2&prefix=placed", &[]).await;
+        let body = String::from_utf8(listing.body).unwrap();
+        assert!(body.contains(&format!("<ETag>{}</ETag>", escape(&head.headers["etag"]))));
     }
 
     #[tokio::test]

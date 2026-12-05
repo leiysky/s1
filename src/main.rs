@@ -22,7 +22,7 @@ use s1::Config;
 use s1::DEFAULT_MIN_PART_SIZE;
 use s1::ReadFaults;
 use s1::Stats;
-use s1::serve;
+use s1::serve_until;
 
 struct Args {
     bucket: String,
@@ -129,14 +129,36 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let mut terminate =
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(signal) => signal,
+            Err(error) => {
+                eprintln!("cannot register SIGTERM handler: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
+    let mut interrupt =
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()) {
+            Ok(signal) => signal,
+            Err(error) => {
+                eprintln!("cannot register SIGINT handler: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
+    let shutdown = async {
+        tokio::select! {
+            _ = terminate.recv() => {},
+            _ = interrupt.recv() => {},
+        }
+    };
     println!(
-        "goose-test-s3 serving s3://{} from {} on http://{} (stats at /__stats)",
+        "s1 serving s3://{} from {} on http://{} (stats at /__stats)",
         config.bucket,
         config.root.display(),
         args.address
     );
     let stats = Arc::new(Stats::new());
-    if let Err(error) = serve(config, listener, stats).await {
+    if let Err(error) = serve_until(config, listener, stats, shutdown).await {
         eprintln!("server stopped: {error}");
         return ExitCode::FAILURE;
     }
