@@ -430,7 +430,11 @@ impl Server {
         let mut injected = std::time::Duration::ZERO;
         if !wait.is_zero() {
             let before = fastant::Instant::now();
+            #[cfg(feature = "hyper")]
             tokio::time::sleep(wait).await;
+            // Native dispatch runs on the connection's own blocking thread.
+            #[cfg(not(feature = "hyper"))]
+            std::thread::sleep(wait);
             injected = before.elapsed();
         }
         let attempt = request
@@ -510,6 +514,12 @@ impl Server {
             .response
             .headers_mut()
             .insert("x-s1-profile-version", epoch.version.into());
+        if rate > 0 {
+            handled
+                .response
+                .headers_mut()
+                .insert("x-s1-profile-bytes-per-second", rate.into());
+        }
         handled.response
     }
 

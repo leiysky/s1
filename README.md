@@ -178,7 +178,7 @@ to `GET /__profile` with the benchmark. The initial version is 1.
 | Profile | First-byte delay in ms (min / median / p95 / p99 / max) | Per-connection MiB/s | Read / write requests/s per prefix |
 |---|---|---|---|
 | zero (default) | 0 | unlimited | unlimited |
-| s3-standard | 50 / 100 / 200 / 400 / 800 | 50–100 | 5,500 / 3,500 |
+| s3-standard | 50 / 100 / 200 / 400 / 800 | 50–100 | 11,000 / 3,500 |
 | s3-express | 0.5 / 3 / 8 / 15 / 30 | 100–250 | 200,000 / 100,000 |
 
 These are initial simulator estimates pending same-region cloud calibration.
@@ -186,7 +186,7 @@ The Standard bandwidth range comes from leiysky's measurements. AWS describes
 typical Standard latency and per-prefix request rates in its
 [performance guide](https://docs.aws.amazon.com/AmazonS3/latest/userguide/optimizing-performance.html).
 Its [Express guide](https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-express-optimizing-performance.html)
-describes single-digit millisecond latency and directory-bucket rates. Applying
+describes single-digit millisecond latency. The [AWS S3 FAQ](https://aws.amazon.com/s3/faqs/) lists the default directory-bucket rates. Applying
 Express rates to each simulated prefix and assigning its bandwidth and tail
 percentiles are modeling choices.
 
