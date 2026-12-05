@@ -38,7 +38,7 @@ struct Args {
 
 fn parse_args() -> Result<Args, String> {
     let mut args = Args {
-        bucket: "goose".to_owned(),
+        bucket: "bench".to_owned(),
         root: PathBuf::from("."),
         address: "127.0.0.1:9000".to_owned(),
         delay_ms: 0,
@@ -83,7 +83,7 @@ fn parse_args() -> Result<Args, String> {
             }
             "-h" | "--help" => {
                 println!(
-                    "goose-test-s3 --root <dir> [--bucket goose] [--address 127.0.0.1:9000]\n\
+                    "s1 --root <dir> [--bucket bench] [--address 127.0.0.1:9000]\n\
                      \x20               [--delay-ms N] [--bytes-per-second N]\n\
                      \x20               [--write-bytes-per-second N] [--short-read-bytes N]\n\
                      \x20               [--put-fail-after-bytes N] [--min-part-size N]\n\
