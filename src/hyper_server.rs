@@ -31,12 +31,19 @@ pub(super) async fn serve(
     stream: TcpStream,
     server: Arc<crate::Server>,
     stopped: watch::Receiver<bool>,
+    connection_id: u64,
 ) {
     let budget = server.config.faults.short_read_bytes;
     if budget == 0 {
-        serve_connection(TokioIo::new(stream), server, stopped).await;
+        serve_connection(TokioIo::new(stream), server, stopped, connection_id).await;
     } else {
-        serve_connection(TruncatingIo::new(stream, budget), server, stopped).await;
+        serve_connection(
+            TruncatingIo::new(stream, budget),
+            server,
+            stopped,
+            connection_id,
+        )
+        .await;
     }
 }
 
@@ -61,14 +68,17 @@ async fn serve_connection(
     io: impl hyper::rt::Read + hyper::rt::Write + Unpin,
     server: Arc<crate::Server>,
     mut stopped: tokio::sync::watch::Receiver<bool>,
+    connection_id: u64,
 ) {
+    let ordinal = std::sync::atomic::AtomicU64::new(1);
     let service = service_fn(move |request| {
+        let ordinal = ordinal.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let server = Arc::clone(&server);
         async move {
             let request = request.map(|body: hyper::body::Incoming| {
                 body.map_err(std::io::Error::other).boxed_unsync()
             });
-            let response = server.handle(request).await;
+            let response = server.handle(request, connection_id, ordinal).await;
             Ok::<_, std::convert::Infallible>(response.map(to_hyper_body))
         }
     });

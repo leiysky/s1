@@ -40,11 +40,12 @@ pub(super) fn start_connection(
     stream: tokio::net::TcpStream,
     server: Arc<Server>,
     stopped: watch::Receiver<bool>,
+    connection: u64,
 ) -> io::Result<tokio::sync::oneshot::Receiver<()>> {
     let runtime = Handle::current();
     let (finished, done) = tokio::sync::oneshot::channel();
     std::thread::Builder::new().spawn(move || {
-        let _ = serve(stream, server, stopped, runtime);
+        let _ = serve(stream, server, stopped, connection, runtime);
         let _ = finished.send(());
     })?;
     Ok(done)
@@ -54,6 +55,7 @@ fn serve(
     stream: tokio::net::TcpStream,
     server: Arc<Server>,
     stopped: watch::Receiver<bool>,
+    connection: u64,
     runtime: Handle,
 ) -> io::Result<()> {
     let mut socket = stream.into_std()?;
@@ -62,6 +64,7 @@ fn serve(
     socket.set_write_timeout(Some(IO_TIMEOUT))?;
     let mut input = BufReader::with_capacity(64 * 1024, socket.try_clone()?);
 
+    let mut ordinal = 0;
     let mut idle_since = Instant::now();
     while !should_stop(&stopped) {
         socket.set_read_timeout(Some(IDLE_POLL))?;
@@ -109,7 +112,8 @@ fn serve(
 
         let state = Arc::new(Mutex::new(Inbound { input, framing }));
         let request = request.map(|()| RequestBody(Arc::clone(&state)).boxed_unsync());
-        let response = runtime.block_on(server.handle(request));
+        ordinal += 1;
+        let response = runtime.block_on(server.handle(request, connection, ordinal));
         let inbound = Arc::into_inner(state)
             .expect("the handler released the request body")
             .into_inner()
