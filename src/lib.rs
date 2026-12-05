@@ -491,7 +491,10 @@ impl Server {
         };
         if read && !wait.is_zero() {
             let processing = started.elapsed().saturating_sub(handled.injected);
-            injected = profile::sleep(wait.saturating_sub(processing)).await;
+            // The zero-profile measurement includes the handler's own work.
+            // Deduct whichever is larger so that time is counted only once.
+            let overhead = std::time::Duration::from_micros(epoch.read_transport_overhead_us);
+            injected = profile::sleep(wait.saturating_sub(processing.max(overhead))).await;
             if let Some(accounting) = &handled.accounted {
                 accounting.add_injected(injected);
             }

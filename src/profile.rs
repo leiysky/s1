@@ -48,6 +48,7 @@ pub(super) struct Epoch {
     pub(super) seed: u64,
     pub(super) version: u64,
     latency_us_min_p50_p95_p99_max: [u64; 5],
+    pub(super) read_transport_overhead_us: u64,
     connection_mib_per_second: [u64; 2],
     prefix_read_write_rps: [u64; 2],
     #[serde(skip)]
@@ -80,6 +81,15 @@ impl Epoch {
             seed,
             version,
             latency_us_min_p50_p95_p99_max: latency,
+            // The unshaped 4 KiB Range measured 436 us median on the Linux
+            // data machine. This only calibrates the native loopback model.
+            read_transport_overhead_us: if matches!(profile, StorageProfile::S3Express)
+                && cfg!(all(target_os = "linux", not(feature = "hyper")))
+            {
+                436
+            } else {
+                0
+            },
             connection_mib_per_second: bandwidth,
             prefix_read_write_rps: quota,
             next: Mutex::default(),

@@ -214,3 +214,10 @@ endpoints bypass shaping.
 Statistics also retain the parameter set and number of object requests started
 under each previous version in `previous_profiles`. These counts cover the
 entire server regardless of the statistics prefix or attempt filter.
+
+The native Linux Express read model includes the measured 436 µs median
+client-to-first-payload cost of a zero-profile 4 KiB loopback Range on the
+data machine. Before emitting a read response it subtracts the larger of this
+baseline and the actual handler preparation time from the first-byte target.
+The effective allowance is reported as `read_transport_overhead_us`. Other
+transports currently use their observed handler preparation time alone.
