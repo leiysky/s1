@@ -216,8 +216,13 @@ latency draw. s1 interpolates between the five percentile points. Each
 connection draws one integer MiB/s ceiling per profile and seed for streaming
 object reads, writes and part uploads. Manual latency adds to the profile delay.
 An explicit nonzero manual read or write ceiling can lower that direction's
-rate. Requests queue for evenly spaced admissions per first key directory
-and direction. Root keys share one prefix, LIST uses its requested prefix,
+rate. By default each first key directory has separate read and write buckets.
+Each starts with one second of credit and replenishes continuously at its configured
+rate. An excess request receives HTTP 503 with S3 code `SlowDown` before any
+object operation. Set `--overload queue` to use evenly spaced admissions
+instead. The zero profile has unlimited admission in either mode. The simulator
+keeps its rates fixed to make retries reproducible. AWS describes the Standard
+rates above as minimum supported rates and can scale beyond them. Root keys share one prefix, LIST uses its requested prefix,
 and a bucket-level batch delete consumes one root write admission.
 
 Switch profiles during a scan with
@@ -225,7 +230,7 @@ Switch profiles during a scan with
 The response and the `profile` field of `GET /__stats`
 include the effective parameters, seed and version. Each object response carries
 `x-s1-profile-version`; active transfers finish under their original version.
-A switch starts fresh request-rate queues. The existing
+A switch resets admission state and preserves the chosen overload policy. Each profile reports its cumulative `requests_throttled`. The existing
 `injected_us_total`, `injected_read_us_total` and `injected_write_us_total`
 counters include profile waits and stream pacing. Take counter differences
 between phases after draining earlier requests. The management and statistics

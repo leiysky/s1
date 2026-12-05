@@ -22,13 +22,14 @@ use s1::Config;
 use s1::DEFAULT_MIN_PART_SIZE;
 use s1::ReadFaults;
 use s1::Stats;
-use s1::{StorageProfile, serve_until_with_profile};
+use s1::{Overload, StorageProfile, serve_until_with_overload};
 
 mod bench;
 
 struct Args {
     profile: StorageProfile,
     seed: u64,
+    overload: Overload,
     bucket: String,
     root: PathBuf,
     address: String,
@@ -46,6 +47,7 @@ fn parse_args() -> Result<Args, String> {
     let mut args = Args {
         profile: StorageProfile::Zero,
         seed: 0,
+        overload: Overload::default(),
         bucket: "bench".to_owned(),
         root: PathBuf::from("."),
         address: "127.0.0.1:9000".to_owned(),
@@ -64,6 +66,7 @@ fn parse_args() -> Result<Args, String> {
     while let Some(item) = items.next() {
         let mut value = || items.next().ok_or_else(|| format!("{item} needs a value"));
         match item.as_str() {
+            "--overload" => args.overload = value()?.parse()?,
             "--profile" => args.profile = value()?.parse()?,
             "--seed" => args.seed = value()?.parse().map_err(|_| "seed must be a u64")?,
             "--bucket" => args.bucket = value()?,
@@ -98,7 +101,7 @@ fn parse_args() -> Result<Args, String> {
             "-h" | "--help" => {
                 println!(
                     "s1 --root <dir> [--bucket bench] [--address 127.0.0.1:9000]\n\
-                     \x20               [--profile zero|s3-standard|s3-standard-pessimistic|s3-express] [--seed N] [--delay-ms N] [--bytes-per-second N]\n\
+                     \x20               [--profile zero|s3-standard|s3-standard-pessimistic|s3-express] [--overload slowdown|queue] [--seed N] [--delay-ms N] [--bytes-per-second N]\n\
                      \x20               [--write-bytes-per-second N] [--short-read-bytes N]\n\
                      \x20               [--put-fail-after-bytes N] [--min-part-size N]\n\
                      Serves /<bucket>/<key> from <dir> and reports /__stats."
@@ -190,8 +193,16 @@ async fn main() -> ExitCode {
         listener.local_addr().expect("bound listener address")
     );
     let stats = Arc::new(Stats::new());
-    if let Err(error) =
-        serve_until_with_profile(config, listener, stats, args.profile, args.seed, shutdown).await
+    if let Err(error) = serve_until_with_overload(
+        config,
+        listener,
+        stats,
+        args.profile,
+        args.seed,
+        args.overload,
+        shutdown,
+    )
+    .await
     {
         eprintln!("server stopped: {error}");
         return ExitCode::FAILURE;
