@@ -181,7 +181,7 @@ async fn main() -> ExitCode {
         "s1 serving s3://{} from {} on http://{} (stats at /__stats)",
         config.bucket,
         config.root.display(),
-        args.address
+        listener.local_addr().expect("bound listener address")
     );
     let stats = Arc::new(Stats::new());
     if let Err(error) = serve_until(config, listener, stats, shutdown).await {

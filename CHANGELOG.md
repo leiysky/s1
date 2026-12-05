@@ -6,6 +6,9 @@ explicitly, because a replay that compares counters across versions depends on t
 
 ## Unreleased
 
+- Set TCP_NODELAY on accepted sockets so small keep-alive responses can send
+  their body immediately after the headers.
+
 - Object and multipart ETags are now opaque XXH3 values derived from filesystem
   metadata. HEAD, GET, LIST and writes use the same file identity. Obtain fresh
   ETags after upgrading and restart any multipart uploads started with v0.1.x.
