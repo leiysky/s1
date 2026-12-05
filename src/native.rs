@@ -20,7 +20,7 @@ use std::net::TcpStream;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, Version, header};
@@ -33,6 +33,7 @@ use crate::{FileResponse, ResBody, Server};
 const MAX_HEAD: usize = 64 * 1024;
 const CHUNK: usize = 1024 * 1024;
 const IDLE_POLL: Duration = Duration::from_millis(250);
+const KEEP_ALIVE_IDLE: Duration = Duration::from_secs(2);
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(super) fn start_connection(
@@ -61,12 +62,18 @@ fn serve(
     socket.set_write_timeout(Some(IO_TIMEOUT))?;
     let mut input = BufReader::with_capacity(64 * 1024, socket.try_clone()?);
 
+    let mut idle_since = Instant::now();
     while !should_stop(&stopped) {
         socket.set_read_timeout(Some(IDLE_POLL))?;
         match input.fill_buf() {
             Ok([]) => break,
             Ok(_) => {}
-            Err(error) if timed_out(&error) => continue,
+            Err(error) if timed_out(&error) => {
+                if idle_since.elapsed() >= KEEP_ALIVE_IDLE {
+                    break;
+                }
+                continue;
+            }
             Err(error) => return Err(error),
         }
         if should_stop(&stopped) {
@@ -118,6 +125,7 @@ fn serve(
             response,
             &runtime,
         )?;
+        idle_since = Instant::now();
         if !keep_alive || !whole_body {
             break;
         }
