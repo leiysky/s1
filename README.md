@@ -110,3 +110,28 @@ before each cold GET comparison.
 `--check` fails if the measured workload misses the acceptance thresholds.
 `--quick` uses a 64 MiB fixture and 1,000 keys. With `--quick --check`, the exit
 status checks the 80% filesystem ratios.
+
+## Reuse a benchmark dataset
+
+Run snapshot commands with the server stopped. Names accept letters, digits,
+hyphens and underscores.
+
+```sh
+s1 snapshot create --root /path/to/bucket baseline
+s1 snapshot list --root /path/to/bucket
+s1 snapshot restore --root /path/to/bucket baseline
+s1 snapshot pack --root /path/to/bucket baseline /path/to/baseline.tar
+s1 snapshot unpack --root /path/to/another-bucket /path/to/baseline.tar
+s1 --root /path/to/bucket --snapshot baseline --reset-on-start
+```
+
+Create and restore use filesystem clones where available and hard links
+otherwise. Use the service or an atomic file replacement to change live
+objects. In-place edits can change a snapshot that shares a hard link.
+Restore replaces the current bucket contents and leaves the named snapshots
+available for the next run. It neither warms nor evicts the file cache.
+
+Bundles contain the data and a manifest of object lengths and XXH3-128
+checksums. Unpack verifies the manifest before publishing the imported
+snapshot. Write archive files outside the live bucket if they should survive
+future restores.

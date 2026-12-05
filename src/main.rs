@@ -36,6 +36,8 @@ struct Args {
     short_read_bytes: u64,
     put_fail_after_bytes: u64,
     min_part_size: u64,
+    snapshot: Option<String>,
+    reset_on_start: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -51,12 +53,16 @@ fn parse_args() -> Result<Args, String> {
         short_read_bytes: 0,
         put_fail_after_bytes: 0,
         min_part_size: DEFAULT_MIN_PART_SIZE,
+        snapshot: None,
+        reset_on_start: false,
     };
     let mut items = std::env::args().skip(1);
     while let Some(item) = items.next() {
         let mut value = || items.next().ok_or_else(|| format!("{item} needs a value"));
         match item.as_str() {
             "--bucket" => args.bucket = value()?,
+            "--snapshot" => args.snapshot = Some(value()?),
+            "--reset-on-start" => args.reset_on_start = true,
             "--root" => args.root = PathBuf::from(value()?),
             "--address" => args.address = value()?,
             "--delay-ms" => {
@@ -101,14 +107,10 @@ fn parse_args() -> Result<Args, String> {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    if std::env::args().nth(1).as_deref() == Some("bench") {
-        return match bench::run(std::env::args().skip(2)) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("{error}");
-                ExitCode::FAILURE
-            }
-        };
+    match std::env::args().nth(1).as_deref() {
+        Some("bench") => return report(bench::run(std::env::args().skip(2))),
+        Some("snapshot") => return report(s1::snapshot::run(std::env::args().skip(2))),
+        _ => {}
     }
     let args = match parse_args() {
         Ok(args) => args,
@@ -117,6 +119,19 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if args.reset_on_start {
+        let Some(name) = &args.snapshot else {
+            eprintln!("--reset-on-start needs --snapshot NAME");
+            return ExitCode::FAILURE;
+        };
+        if let Err(error) = s1::snapshot::restore(&args.root, name) {
+            eprintln!("cannot restore snapshot {name}: {error}");
+            return ExitCode::FAILURE;
+        }
+    } else if args.snapshot.is_some() {
+        eprintln!("--snapshot needs --reset-on-start");
+        return ExitCode::FAILURE;
+    }
     let config = Config {
         bucket: args.bucket,
         root: args.root,
@@ -174,4 +189,14 @@ async fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
+}
+
+fn report(result: Result<(), impl std::fmt::Display>) -> ExitCode {
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
+    }
 }

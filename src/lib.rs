@@ -46,6 +46,7 @@ mod hyper_server;
 mod native;
 #[cfg(target_os = "linux")]
 pub mod page_cache;
+pub mod snapshot;
 mod stats;
 
 type ReqBody = http_body_util::combinators::UnsyncBoxBody<Bytes, std::io::Error>;
@@ -286,6 +287,9 @@ fn sync_data_root(root: &std::path::Path) -> std::io::Result<()> {
 fn sync_data_root(root: &std::path::Path) -> std::io::Result<()> {
     for entry in std::fs::read_dir(root)? {
         let entry = entry?;
+        if entry.file_name() == snapshot::DIRECTORY {
+            continue;
+        }
         let kind = entry.file_type()?;
         if kind.is_dir() {
             sync_data_root(&entry.path())?;
@@ -826,11 +830,11 @@ impl Server {
             Err(handled) => return *handled,
         };
         let keys = keys_in_delete(&request_body);
-        if keys.is_empty() {
+        if keys.is_empty() || keys.iter().any(|key| !valid_object_key(key)) {
             return error_handled(
                 StatusCode::BAD_REQUEST,
                 "MalformedXML",
-                "the request named no keys",
+                "the request must name valid object keys",
             );
         }
         let quiet = String::from_utf8_lossy(&request_body).contains("<Quiet>true</Quiet>");
@@ -947,12 +951,7 @@ impl Server {
         // A key must be relative: an empty segment, a `..` segment or a leading slash
         // would let `root.join` escape the data directory (an absolute path replaces
         // the root outright).
-        if decoded.is_empty()
-            || decoded.starts_with('/')
-            || decoded
-                .split('/')
-                .any(|part| part.is_empty() || part == "." || part == "..")
-        {
+        if !valid_object_key(&decoded) {
             return Err(Box::new(error_handled(
                 StatusCode::BAD_REQUEST,
                 "InvalidRequest",
@@ -1458,6 +1457,9 @@ fn clear_abandoned(root: &std::path::Path) {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
         if path.is_dir() {
+            if name == snapshot::DIRECTORY {
+                continue;
+            }
             if name.ends_with(".claimed") || name.ends_with(".claimed.parts") {
                 let _ = std::fs::remove_dir_all(&path);
             } else if !name.starts_with(".multipart-") {
@@ -1484,6 +1486,11 @@ fn next_upload_id() -> String {
     let ticket = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let nanos = fastant::Instant::now().elapsed().as_nanos();
     format!("{}-{nanos:x}-{ticket}", std::process::id())
+}
+
+fn valid_object_key(key: &str) -> bool {
+    key.split('/')
+        .all(|part| !matches!(part, "" | "." | ".." | snapshot::DIRECTORY))
 }
 
 /// Reads a whole request body, which for a completion is a short list of parts.
