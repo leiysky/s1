@@ -44,6 +44,8 @@ use tokio::net::TcpListener;
 mod hyper_server;
 #[cfg(not(feature = "hyper"))]
 mod native;
+#[cfg(target_os = "linux")]
+pub mod page_cache;
 mod stats;
 
 type ReqBody = http_body_util::combinators::UnsyncBoxBody<Bytes, std::io::Error>;
@@ -1022,10 +1024,6 @@ impl Server {
         let injected = self.inject_latency().await;
         let params = parse_query(query);
         let prefix = params.get("prefix").cloned().unwrap_or_default();
-        let mut entries: Vec<Listed> = Vec::new();
-        collect(&self.config.root, &self.config.root, &prefix, &mut entries).await;
-        entries.sort_by(|left, right| left.key.cmp(&right.key));
-
         // A listing is paged, as S3's is: a caller that asks for more than one page
         // gets a continuation token and asks again, so a run with many objects is not
         // answered with one enormous response.
@@ -1034,16 +1032,37 @@ impl Server {
             .and_then(|value| value.parse::<usize>().ok())
             .unwrap_or(DEFAULT_MAX_KEYS)
             .clamp(1, DEFAULT_MAX_KEYS);
+        let root = self.config.root.clone();
+        let query_prefix = prefix.clone();
+        let delimiter = params
+            .get("delimiter")
+            .filter(|value| value.as_str() == "/")
+            .cloned();
+        let group = delimiter.is_some();
         let after = params
             .get("continuation-token")
             .cloned()
             .unwrap_or_default();
-        if !after.is_empty() {
-            entries.retain(|entry| entry.key.as_str() > after.as_str());
-        }
+        let listed = tokio::task::spawn_blocking(move || {
+            let mut page = ListingPage {
+                prefix: &query_prefix,
+                after: &after,
+                group,
+                limit: max_keys + 1,
+                entries: Vec::new(),
+            };
+            page.visit(&root, "")?;
+            Ok::<_, std::io::Error>(page.entries)
+        })
+        .await;
+        let mut entries = match listed {
+            Ok(Ok(entries)) => entries,
+            Ok(Err(error)) => return io_error_handled(&error),
+            Err(error) => return io_error_handled(&std::io::Error::other(error)),
+        };
         let truncated = entries.len() > max_keys;
         entries.truncate(max_keys);
-        let next_token = entries.last().map(|entry| entry.key.clone());
+        let next_token = entries.last().map(Listed::key);
         let mut body = String::from(
             r#"<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">"#,
         );
@@ -1054,8 +1073,11 @@ impl Server {
             escape(&prefix),
             entries.len()
         ));
+        if group {
+            body.push_str("<Delimiter>/</Delimiter>");
+        }
         if truncated {
-            if let Some(token) = &next_token {
+            if let Some(token) = next_token {
                 body.push_str(&format!(
                     "<NextContinuationToken>{}</NextContinuationToken>",
                     escape(token)
@@ -1063,16 +1085,27 @@ impl Server {
             }
         }
         for entry in entries {
-            // A real listing carries the modification time and a tag; a client that
-            // deserialises the response insists on them, so they are always sent.
-            body.push_str(&format!(
-                "<Contents><Key>{}</Key><Size>{}</Size><LastModified>{}</LastModified>\
-                 <ETag>{}</ETag><StorageClass>STANDARD</StorageClass></Contents>",
-                escape(&entry.key),
-                entry.size,
-                iso8601(entry.modified),
-                escape(&entry.tag),
-            ));
+            match entry {
+                Listed::Object { key, metadata } => {
+                    let modified = metadata
+                        .modified()
+                        .ok()
+                        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                        .unwrap_or_default();
+                    body.push_str(&format!(
+                        "<Contents><Key>{}</Key><Size>{}</Size><LastModified>{}</LastModified>\
+                         <ETag>{}</ETag><StorageClass>STANDARD</StorageClass></Contents>",
+                        escape(&key),
+                        metadata.len(),
+                        iso8601(modified),
+                        escape(&metadata_tag(&metadata)),
+                    ));
+                }
+                Listed::Prefix(prefix) => body.push_str(&format!(
+                    "<CommonPrefixes><Prefix>{}</Prefix></CommonPrefixes>",
+                    escape(&prefix),
+                )),
+            }
         }
         body.push_str("</ListBucketResult>");
         let length = body.len() as u64;
@@ -1289,11 +1322,96 @@ async fn finish_file(file: &mut tokio::fs::File) -> std::io::Result<std::fs::Met
 pub const DEFAULT_MAX_KEYS: usize = 1000;
 
 /// One object as a listing reports it.
-struct Listed {
-    key: String,
-    size: u64,
-    modified: std::time::Duration,
-    tag: String,
+enum Listed {
+    Object {
+        key: String,
+        metadata: std::fs::Metadata,
+    },
+    Prefix(String),
+}
+
+impl Listed {
+    fn key(&self) -> &str {
+        match self {
+            Self::Object { key, .. } | Self::Prefix(key) => key,
+        }
+    }
+}
+
+struct ListingPage<'a> {
+    prefix: &'a str,
+    after: &'a str,
+    group: bool,
+    limit: usize,
+    entries: Vec<Listed>,
+}
+
+impl ListingPage<'_> {
+    /// Walk a page in key order and prune directories covered by the continuation
+    /// token. Only the entries that can appear in this page need a metadata lookup.
+    fn visit(&mut self, dir: &std::path::Path, parent: &str) -> std::io::Result<()> {
+        let mut children = Vec::new();
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if name.starts_with(".tmp-") || name.starts_with(".multipart-") || name == ".snapshots"
+            {
+                continue;
+            }
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                let key = format!("{parent}{name}/");
+                let in_prefix = key.starts_with(self.prefix) || self.prefix.starts_with(&key);
+                let past_token = key.as_str() > self.after || self.after.starts_with(&key);
+                if in_prefix && past_token {
+                    children.push((key, entry, true));
+                }
+            } else if kind.is_file() {
+                let key = format!("{parent}{name}");
+                if key.starts_with(self.prefix) && key.as_str() > self.after {
+                    children.push((key, entry, false));
+                }
+            }
+        }
+        children.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        for (key, entry, directory) in children {
+            if self.entries.len() == self.limit {
+                break;
+            }
+            if directory {
+                if self.group && key.len() > self.prefix.len() && key.starts_with(self.prefix) {
+                    if key.as_str() > self.after && tree_has_object(&entry.path())? {
+                        self.entries.push(Listed::Prefix(key));
+                    }
+                } else {
+                    self.visit(&entry.path(), &key)?;
+                }
+            } else if let Ok(metadata) = entry.metadata() {
+                self.entries.push(Listed::Object { key, metadata });
+            }
+        }
+        Ok(())
+    }
+}
+
+fn tree_has_object(dir: &std::path::Path) -> std::io::Result<bool> {
+    let mut page = ListingPage {
+        prefix: "",
+        after: "",
+        group: false,
+        limit: 1,
+        entries: Vec::new(),
+    };
+    page.visit(dir, "")?;
+    Ok(!page.entries.is_empty())
 }
 
 /// `2006-01-02T15:04:05.000Z`, the form a listing uses for `LastModified`.
@@ -1597,55 +1715,6 @@ fn create_object(temporary: &std::path::Path, path: &std::path::Path) -> std::io
     std::fs::hard_link(temporary, path)?;
     let _ = std::fs::remove_file(temporary);
     Ok(())
-}
-
-fn collect<'a>(
-    root: &'a std::path::Path,
-    dir: &'a std::path::Path,
-    prefix: &'a str,
-    out: &'a mut Vec<Listed>,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
-    Box::pin(async move {
-        let Ok(mut entries) = tokio::fs::read_dir(dir).await else {
-            return;
-        };
-        while let Ok(Some(entry)) = entries.next_entry().await {
-            let path = entry.path();
-            if path.is_dir() {
-                collect(root, &path, prefix, out).await;
-                continue;
-            }
-            let Ok(relative) = path.strip_prefix(root) else {
-                continue;
-            };
-            let key = relative.to_string_lossy().replace('\\', "/");
-            // An upload in progress is a `.tmp-` file beside its target; it is not an
-            // object yet and must not appear in a listing.
-            if key
-                .split('/')
-                .any(|part| part.starts_with(".tmp-") || part.starts_with(".multipart-"))
-            {
-                continue;
-            }
-            if !key.starts_with(prefix) {
-                continue;
-            }
-            let Ok(metadata) = entry.metadata().await else {
-                continue;
-            };
-            let modified = metadata
-                .modified()
-                .ok()
-                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                .unwrap_or_default();
-            out.push(Listed {
-                key,
-                size: metadata.len(),
-                modified,
-                tag: metadata_tag(&metadata),
-            });
-        }
-    })
 }
 
 fn parse_query(query: &str) -> BTreeMap<String, String> {

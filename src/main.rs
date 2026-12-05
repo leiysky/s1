@@ -24,6 +24,8 @@ use s1::ReadFaults;
 use s1::Stats;
 use s1::serve_until;
 
+mod bench;
+
 struct Args {
     bucket: String,
     root: PathBuf,
@@ -99,6 +101,15 @@ fn parse_args() -> Result<Args, String> {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    if std::env::args().nth(1).as_deref() == Some("bench") {
+        return match bench::run(std::env::args().skip(2)) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let args = match parse_args() {
         Ok(args) => args,
         Err(error) => {

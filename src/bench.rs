@@ -1,0 +1,414 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Compare the loopback service with the same filesystem and workload.
+
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+const MIB: u64 = 1024 * 1024;
+const RANGE: u64 = 4 * MIB;
+const GB: f64 = 1_000_000_000.0;
+
+pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn std::error::Error>> {
+    let mut root = None;
+    let mut quick = false;
+    let mut check = false;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--root" => root = Some(PathBuf::from(args.next().ok_or("--root needs a path")?)),
+            "--quick" => quick = true,
+            "--check" => check = true,
+            _ => return Err(format!("unknown bench argument {arg}").into()),
+        }
+    }
+    let root = root.ok_or("usage: s1 bench --root DIR [--quick] [--check]")?;
+    let scratch = tempfile::Builder::new()
+        .prefix(".s1-bench-")
+        .tempdir_in(root)?;
+    let input = scratch.path().join("fixture");
+    let bytes = if quick { 64 * MIB } else { 1024 * MIB };
+    let keys = if quick { 1000 } else { 100_000 };
+    let lanes = if quick { vec![8] } else { vec![8, 16, 32] };
+    let mut source = File::create(&input)?;
+    io::copy(&mut File::open("/dev/urandom")?.take(bytes), &mut source)?;
+    source.sync_all()?;
+    drop(source);
+    File::create(scratch.path().join("fixture-16g"))?.set_len(16_000_000_000)?;
+    for group in 0..keys / 1000 {
+        let dir = scratch.path().join(format!("listing/{group:03}"));
+        fs::create_dir_all(&dir)?;
+        for key in 0..1000 {
+            File::create(dir.join(format!("{key:03}")))?;
+        }
+    }
+
+    let server = BenchServer::start(scratch.path())?;
+    let addr = server.addr;
+    let mut dev_null = File::options().write(true).open("/dev/null")?;
+    let mut measures = Vec::new();
+    let head = timed(|| {
+        let res = request(addr, "HEAD", "/bench/fixture-16g", "", None)?;
+        require(
+            res.status == 200 && res.len == 16_000_000_000,
+            "unexpected HEAD response",
+        )
+    })?;
+    measures.push(json!({"name": "first_head", "seconds": head, "pass": head <= 0.001}));
+
+    let cold = cold_read(addr, &input, bytes, &mut dev_null)?;
+    if let Some(value) = cold {
+        measures.push(value);
+    }
+    read_file(&input, &mut dev_null, bytes)?;
+    let cpu_start = cpu_seconds(server.child.id());
+    let (hot_server, hot_total) = best(3, || get(addr, "/bench/fixture", 200, "", bytes))?;
+    let cpu_end = cpu_seconds(server.child.id());
+    let hot_raw = best(3, || read_file(&input, &mut dev_null, bytes))?.0;
+    let cpu = cpu_start
+        .zip(cpu_seconds(server.child.id()))
+        .map(|(before, after)| (after - before) * GB / (bytes * 3) as f64);
+    measures.push(json!({
+        "name": "hot_get", "service_seconds": hot_server, "raw_seconds": hot_raw,
+        "service_seconds_total": hot_total, "gb_per_second": bytes as f64 / hot_server / GB,
+        "service_to_raw": hot_raw / hot_server,
+        "cpu_core_seconds_per_gb": cpu,
+        "pass": bytes as f64 / hot_server / GB >= 5.0 || hot_raw / hot_server >= 0.8,
+    }));
+    for lanes in lanes {
+        let served = best(3, || {
+            ranges(lanes, bytes, |offset| {
+                let range = format!("Range: bytes={offset}-{}\r\n", offset + RANGE - 1);
+                get(addr, "/bench/fixture", 206, &range, RANGE)
+            })
+        })?
+        .0;
+        let raw = best(3, || {
+            ranges(lanes, bytes, |offset| {
+                let mut file = File::open(&input)?;
+                file.seek(SeekFrom::Start(offset))?;
+                read_exact_count(&mut file, RANGE)
+            })
+        })?
+        .0;
+        measures.push(ratio("hot_range", bytes, raw, served, 0.8, Some(lanes)));
+    }
+    let put_bytes = bytes / 2;
+    let served = best(3, || {
+        let res = request(
+            addr,
+            "PUT",
+            "/bench/put",
+            "",
+            Some((File::open(&input)?, put_bytes)),
+        )?;
+        require(
+            res.status == 200 && fs::metadata(scratch.path().join("put"))?.len() == put_bytes,
+            "PUT did not publish the intended size",
+        )
+    })?
+    .0;
+    let raw = best(3, || {
+        let mut dest = File::create(scratch.path().join(".raw-put"))?;
+        read_file(&input, &mut dest, put_bytes)
+    })?
+    .0;
+    let mut put = ratio("put", put_bytes, raw, served, 0.8, None);
+    put["pass"] = json!(put_bytes as f64 / served / GB >= 1.5);
+    measures.push(put);
+
+    let list = timed(|| list_objects(addr, keys))?;
+    measures.push(json!({"name": "list", "keys": keys, "seconds": list, "pass": list <= 1.0}));
+    let ratios_pass = measures
+        .iter()
+        .filter_map(|row| row["service_to_raw"].as_f64())
+        .all(|ratio| ratio >= 0.8);
+    let accepted = measures.iter().all(|row| row["pass"] == true)
+        && cpu.is_some_and(|ratio| ratio <= 0.1)
+        && measures.iter().any(|row| row["name"] == "cold_get");
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "bytes": bytes, "quick": quick, "accepted": accepted, "ratios_pass": ratios_pass,
+            "measures": measures,
+        }))?
+    );
+    if check && !(if quick { ratios_pass } else { accepted }) {
+        return Err("benchmark did not meet the required thresholds".into());
+    }
+    Ok(())
+}
+
+fn ratio(
+    name: &str,
+    bytes: u64,
+    raw: f64,
+    service: f64,
+    threshold: f64,
+    lanes: Option<usize>,
+) -> Value {
+    json!({
+        "name": name, "lanes": lanes, "service_seconds": service, "raw_seconds": raw,
+        "gb_per_second": bytes as f64 / service / GB,
+        "service_to_raw": raw / service, "pass": raw / service >= threshold,
+    })
+}
+
+fn timed(run: impl FnOnce() -> io::Result<()>) -> io::Result<f64> {
+    let start = Instant::now();
+    run()?;
+    Ok(start.elapsed().as_secs_f64())
+}
+
+fn best(repeats: usize, mut run: impl FnMut() -> io::Result<()>) -> io::Result<(f64, f64)> {
+    let mut fastest = f64::INFINITY;
+    let mut total = 0.0;
+    for _ in 0..repeats {
+        let value = timed(&mut run)?;
+        fastest = fastest.min(value);
+        total += value;
+    }
+    Ok((fastest, total))
+}
+
+#[cfg(target_os = "linux")]
+fn cold_read(
+    addr: SocketAddr,
+    path: &Path,
+    bytes: u64,
+    sink: &mut File,
+) -> io::Result<Option<Value>> {
+    let file = File::open(path)?;
+    let check = || {
+        s1::page_cache::evict(&file)?;
+        let pages = s1::page_cache::resident_pages(&file)?;
+        require(pages == 0, "file still has resident pages after eviction")
+    };
+    check()?;
+    let service = timed(|| get(addr, "/bench/fixture", 200, "", bytes))?;
+    check()?;
+    let raw = timed(|| read_file(path, sink, bytes))?;
+    Ok(Some(ratio("cold_get", bytes, raw, service, 0.9, None)))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn cold_read(
+    _addr: SocketAddr,
+    _path: &Path,
+    _bytes: u64,
+    _sink: &mut File,
+) -> io::Result<Option<Value>> {
+    Ok(None)
+}
+
+#[cfg(target_os = "linux")]
+fn cpu_seconds(pid: u32) -> Option<f64> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, stats) = stat.rsplit_once(')')?;
+    let ticks: Vec<_> = stats.split_whitespace().skip(11).take(2).collect();
+    let ticks = ticks.first()?.parse::<u64>().ok()? + ticks.get(1)?.parse::<u64>().ok()?;
+    // sysconf returns process accounting ticks per second.
+    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    (hz > 0).then_some(ticks as f64 / hz as f64)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn cpu_seconds(_pid: u32) -> Option<f64> {
+    None
+}
+
+fn ranges(lanes: usize, bytes: u64, run: impl Fn(u64) -> io::Result<()> + Sync) -> io::Result<()> {
+    thread::scope(|scope| {
+        let mut workers = Vec::with_capacity(lanes);
+        for lane in 0..lanes {
+            let run = &run;
+            workers.push(scope.spawn(move || {
+                for block in (lane as u64..bytes / RANGE).step_by(lanes) {
+                    run(block * RANGE)?;
+                }
+                Ok(())
+            }));
+        }
+        for worker in workers {
+            worker
+                .join()
+                .map_err(|_| io::Error::other("range worker panicked"))??;
+        }
+        Ok(())
+    })
+}
+
+fn read_exact_count(file: &mut File, bytes: u64) -> io::Result<()> {
+    read_count(&mut file.take(bytes), bytes)
+}
+
+fn read_file(path: &Path, sink: &mut File, mut bytes: u64) -> io::Result<()> {
+    let mut source = File::open(path)?;
+    let mut buffer = vec![0; MIB as usize];
+    while bytes != 0 {
+        let read = bytes.min(buffer.len() as u64) as usize;
+        source.read_exact(&mut buffer[..read])?;
+        sink.write_all(&buffer[..read])?;
+        bytes -= read as u64;
+    }
+    Ok(())
+}
+
+fn read_count(reader: &mut impl Read, exact: u64) -> io::Result<()> {
+    require(
+        io::copy(reader, &mut io::sink())? == exact,
+        "response body size differed from the expected size",
+    )
+}
+
+fn get(addr: SocketAddr, path: &str, status: u16, extra: &str, len: u64) -> io::Result<()> {
+    let mut res = request(addr, "GET", path, extra, None)?;
+    require(
+        res.status == status && res.len == len,
+        "unexpected GET status or length",
+    )?;
+    read_count(&mut res.body, len)
+}
+
+fn list_objects(addr: SocketAddr, keys: usize) -> io::Result<()> {
+    let mut found = 0;
+    let mut path = "/bench?list-type=2&prefix=listing/".to_owned();
+    loop {
+        let res = request(addr, "GET", &path, "", None)?;
+        require(res.status == 200, "LIST failed")?;
+        let mut xml = String::new();
+        res.body.take(res.len).read_to_string(&mut xml)?;
+        found += xml.matches("<Contents>").count();
+        if !xml.contains("<IsTruncated>true</IsTruncated>") {
+            return require(found == keys, "LIST returned an unexpected number of keys");
+        }
+        let (_, token) = xml
+            .split_once("<NextContinuationToken>")
+            .ok_or_else(|| io::Error::other("LIST omitted the next token"))?;
+        let (token, _) = token
+            .split_once("</NextContinuationToken>")
+            .ok_or_else(|| io::Error::other("LIST returned an invalid token"))?;
+        require(
+            found < keys,
+            "LIST did not terminate at the expected key count",
+        )?;
+        path = format!("/bench?list-type=2&prefix=listing/&continuation-token={token}");
+    }
+}
+
+struct HttpResponse {
+    status: u16,
+    len: u64,
+    body: BufReader<TcpStream>,
+}
+
+fn request(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    extra: &str,
+    source: Option<(File, u64)>,
+) -> io::Result<HttpResponse> {
+    let mut socket = TcpStream::connect(addr)?;
+    socket.set_read_timeout(Some(Duration::from_secs(60)))?;
+    socket.set_write_timeout(Some(Duration::from_secs(60)))?;
+    let len = source.as_ref().map_or(0, |(_, len)| *len);
+    write!(
+        socket,
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Length: {len}\r\n{extra}\r\n"
+    )?;
+    if let Some((file, len)) = source {
+        require(
+            io::copy(&mut file.take(len), &mut socket)? == len,
+            "PUT input ended early",
+        )?;
+    }
+    let mut body = BufReader::with_capacity(64 * 1024, socket);
+    let mut line = String::new();
+    body.read_line(&mut line)?;
+    let status = line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|field| field.parse().ok())
+        .ok_or_else(|| io::Error::other("missing HTTP status"))?;
+    let mut len = 0;
+    loop {
+        line.clear();
+        if body.read_line(&mut line)? == 0 {
+            return Err(io::Error::other("HTTP headers ended early"));
+        }
+        if line == "\r\n" {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case("content-length") {
+                len = value.trim().parse().map_err(io::Error::other)?;
+            }
+        }
+    }
+    Ok(HttpResponse { status, len, body })
+}
+
+fn require(condition: bool, message: &str) -> io::Result<()> {
+    if condition {
+        Ok(())
+    } else {
+        Err(io::Error::other(message))
+    }
+}
+
+struct BenchServer {
+    child: Child,
+    addr: SocketAddr,
+}
+
+impl BenchServer {
+    fn start(root: &Path) -> io::Result<Self> {
+        let addr = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+        let child = Command::new(std::env::current_exe()?)
+            .arg("--root")
+            .arg(root)
+            .arg("--address")
+            .arg(addr.to_string())
+            .stdout(Stdio::null())
+            .spawn()?;
+        let mut server = Self { child, addr };
+        for _ in 0..100 {
+            if request(addr, "GET", "/__stats", "", None).is_ok_and(|res| res.status == 200) {
+                return Ok(server);
+            }
+            if server.child.try_wait()?.is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        Err(io::Error::other("bench server failed to start"))
+    }
+}
+
+impl Drop for BenchServer {
+    fn drop(&mut self) {
+        // All fixtures belong to this temporary run; timed samples have already
+        // completed and the child is waited on before the directory is removed.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
