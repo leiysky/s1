@@ -24,6 +24,7 @@ pub enum StorageProfile {
     #[default]
     Zero,
     S3Standard,
+    S3StandardPessimistic,
     S3Express,
 }
 
@@ -32,9 +33,10 @@ impl std::str::FromStr for StorageProfile {
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
             "zero" => Ok(Self::Zero),
+            "s3-standard-pessimistic" => Ok(Self::S3StandardPessimistic),
             "s3-standard" => Ok(Self::S3Standard),
             "s3-express" => Ok(Self::S3Express),
-            _ => Err("expected zero, s3-standard or s3-express"),
+            _ => Err("expected zero, s3-standard, s3-standard-pessimistic or s3-express"),
         }
     }
 }
@@ -57,6 +59,11 @@ impl Epoch {
         let (latency, bandwidth, quota) = match profile {
             StorageProfile::Zero => ([0; 5], [0; 2], [0; 2]),
             StorageProfile::S3Standard => (
+                [10_000, 30_000, 63_750, 150_000, 300_000],
+                [50, 100],
+                [11000, 3500],
+            ),
+            StorageProfile::S3StandardPessimistic => (
                 [50_000, 100_000, 200_000, 400_000, 800_000],
                 [50, 100],
                 [11000, 3500],
@@ -159,8 +166,8 @@ mod tests {
             })
             .collect();
         draws.sort_unstable();
-        assert!((95_000..105_000).contains(&draws[5000]));
-        assert!((360_000..450_000).contains(&draws[9900]));
+        assert!((28_000..32_000).contains(&draws[5000]));
+        assert!((130_000..180_000).contains(&draws[9900]));
     }
 
     #[test]

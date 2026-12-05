@@ -170,7 +170,7 @@ The Range client opens one TCP connection for each request. Cold GET and raw col
 
 ### Storage profiles
 
-Choose a storage model with `--profile zero|s3-standard|s3-express` and a
+Choose a storage model with `--profile zero|s3-standard|s3-standard-pessimistic|s3-express` and a
 repeatable integer `--seed` (default 0). Start all comparison runs with the
 same binary, seed, request sequence and connection pattern. Save the response
 to `GET /__profile` with the benchmark. The initial version is 1.
@@ -178,11 +178,12 @@ to `GET /__profile` with the benchmark. The initial version is 1.
 | Profile | First-byte delay in ms (min / median / p95 / p99 / max) | Per-connection MiB/s | Read / write requests/s per prefix |
 |---|---|---|---|
 | zero (default) | 0 | unlimited | unlimited |
-| s3-standard | 50 / 100 / 200 / 400 / 800 | 50–100 | 11,000 / 3,500 |
+| s3-standard | 10 / 30 / 63.75 / 150 / 300 | 50–100 | 11,000 / 3,500 |
+| s3-standard-pessimistic | 50 / 100 / 200 / 400 / 800 | 50–100 | 11,000 / 3,500 |
 | s3-express | 0.5 / 3 / 8 / 15 / 30 | 100–250 | 200,000 / 100,000 |
 
 These are initial simulator estimates pending same-region cloud calibration.
-The Standard bandwidth range comes from leiysky's measurements. AWS describes
+The Standard median follows the 30 ms base latency in [AnyBlob, §2.8](https://www.vldb.org/pvldb/vol16/p2769-durner.pdf). Its p90 and p99 (60 and 150 ms) are model estimates. The pessimistic preset keeps a 100 ms median for sensitivity checks. The Standard bandwidth range comes from leiysky's measurements. AWS describes
 typical Standard latency and per-prefix request rates in its
 [performance guide](https://docs.aws.amazon.com/AmazonS3/latest/userguide/optimizing-performance.html).
 Its [Express guide](https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-express-optimizing-performance.html)

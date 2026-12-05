@@ -98,7 +98,7 @@ fn parse_args() -> Result<Args, String> {
             "-h" | "--help" => {
                 println!(
                     "s1 --root <dir> [--bucket bench] [--address 127.0.0.1:9000]\n\
-                     \x20               [--profile zero|s3-standard|s3-express] [--seed N] [--delay-ms N] [--bytes-per-second N]\n\
+                     \x20               [--profile zero|s3-standard|s3-standard-pessimistic|s3-express] [--seed N] [--delay-ms N] [--bytes-per-second N]\n\
                      \x20               [--write-bytes-per-second N] [--short-read-bytes N]\n\
                      \x20               [--put-fail-after-bytes N] [--min-part-size N]\n\
                      Serves /<bucket>/<key> from <dir> and reports /__stats."

@@ -2271,7 +2271,7 @@ mod serve_tests {
         assert_eq!(totals["profile"]["version"], 4);
         assert_eq!(totals["by_prefix"]["requests"], 6);
         for key in ["injected_read_us_total", "injected_write_us_total"] {
-            assert!(totals["by_prefix"][key].as_u64().unwrap() >= 50_000);
+            assert!(totals["by_prefix"][key].as_u64().unwrap() >= 10_000);
         }
         let bad = request(&endpoint, "PUT", "/__profile?name=other", &[]).await;
         assert_eq!(bad.status, 400);

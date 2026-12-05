@@ -69,6 +69,6 @@ if __name__ == "__main__":
         root = Path(directory)
         (root / "data").mkdir()
         (root / "data/file").write_bytes(bytes(16 * 1048576))
-        results = {name: measure(binary, root, name) for name in ("zero", "s3-standard", "s3-express")}
+        results = {name: measure(binary, root, name) for name in ("zero", "s3-standard", "s3-express", "s3-standard-pessimistic")}
         print(json.dumps(dict(binary_sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),
                               profiles=results), indent=2))
