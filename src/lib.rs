@@ -233,7 +233,9 @@ pub async fn serve(
     });
     loop {
         let (stream, _peer) = listener.accept().await?;
-        stream.set_nodelay(true)?;
+        if let Err(error) = stream.set_nodelay(true) {
+            eprintln!("s1: warning: could not enable TCP_NODELAY: {error}");
+        }
         let budget = server.config.faults.short_read_bytes;
         let server = Arc::clone(&server);
         tokio::spawn(async move {
