@@ -93,6 +93,8 @@ touches those is listed in `CHANGELOG.md` under the field or behaviour it affect
 Pin a tag, never a branch: a benchmark result is only reproducible if the service
 it ran against is.
 
+When the backing filesystem reports that it is full, s1 returns HTTP 507 with XML code `InsufficientStorage` and the operating system error message.
+
 ## Licence
 
 Apache-2.0.

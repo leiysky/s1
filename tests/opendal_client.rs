@@ -133,3 +133,45 @@ async fn a_real_client_lists_reads_and_clears_a_run() {
     // Deleting what is already gone is not an error for a caller tidying twice.
     op.delete("runs/1/seg-0").await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn small_ranges_on_one_connection_have_submillisecond_median() {
+    use std::time::{Duration, Instant};
+
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    let running = start().await;
+    let body = [0xa5; 8192];
+    std::fs::write(running.root.path().join("small"), body).unwrap();
+    let addr = running.endpoint.strip_prefix("http://").unwrap();
+    let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    stream.set_nodelay(true).unwrap();
+    let mut reader = BufReader::new(stream);
+    let request = b"GET /goose/small HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-8191\r\n\r\n";
+    let mut samples = Vec::new();
+    for i in 0..33 {
+        reader.get_mut().write_all(request).await.unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        assert!(line.starts_with("HTTP/1.1 206 "), "{line}");
+        loop {
+            line.clear();
+            assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        let start = Instant::now();
+        let mut received = [0; 8192];
+        reader.read_exact(&mut received).await.unwrap();
+        let elapsed = start.elapsed();
+        assert_eq!(received, body);
+        if i > 0 {
+            samples.push(elapsed);
+        }
+    }
+    samples.sort_unstable();
+    let median = (samples[15] + samples[16]) / 2;
+    eprintln!("8 KiB header-to-body median over 32 reads: {median:?}");
+    assert!(median < Duration::from_millis(1), "median {median:?}");
+}
