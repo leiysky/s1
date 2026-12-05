@@ -233,6 +233,7 @@ pub async fn serve(
     });
     loop {
         let (stream, _peer) = listener.accept().await?;
+        stream.set_nodelay(true)?;
         let budget = server.config.faults.short_read_bytes;
         let server = Arc::clone(&server);
         tokio::spawn(async move {
