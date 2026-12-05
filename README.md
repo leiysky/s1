@@ -96,3 +96,17 @@ it ran against is.
 ## Licence
 
 Apache-2.0.
+
+## Measure the service on your machine
+
+Run `s1 bench --root /path/to/test-filesystem` on an otherwise idle machine. It
+creates a temporary 1 GiB fixture and 100,000 listing keys under that directory,
+starts a loopback s1 process and emits JSON. The report compares full GET, 4 MiB
+Range at 8, 16 and 32 concurrent requests, and PUT with the same filesystem
+workloads. It also reports paged LIST time and the first HEAD of a sparse 16 GB
+file. Linux reports process CPU for hot GET and verifies zero resident pages
+before each cold GET comparison.
+
+`--check` fails if the measured workload misses the acceptance thresholds.
+`--quick` uses a 64 MiB fixture and 1,000 keys. With `--quick --check`, the exit
+status checks the 80% filesystem ratios.
