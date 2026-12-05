@@ -58,7 +58,7 @@ enum ResBody {
 }
 
 struct FileResponse {
-    file: tokio::fs::File,
+    file: std::fs::File,
     offset: u64,
     remaining: u64,
     rate: u64,
@@ -1336,19 +1336,37 @@ impl Server {
             Ok(found) => found,
             Err(handled) => return *handled,
         };
-        let file = match tokio::fs::File::open(&path).await {
-            Ok(file) => file,
-            Err(_) => return error_handled(StatusCode::NOT_FOUND, "NoSuchKey", "no such key"),
-        };
-        let metadata = match file.metadata().await {
-            Ok(metadata) => metadata,
-            Err(_) => {
-                return error_handled(
+        // Native requests already run on dedicated blocking connection threads.
+        // Hyper performs the same two filesystem calls in one blocking-pool visit.
+        let open = move || {
+            let file = std::fs::File::open(path).map_err(|_| {
+                Box::new(error_handled(
+                    StatusCode::NOT_FOUND,
+                    "NoSuchKey",
+                    "no such key",
+                ))
+            })?;
+            let metadata = file.metadata().map_err(|_| {
+                Box::new(error_handled(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "InternalError",
                     "metadata",
-                );
+                ))
+            })?;
+            Ok::<_, Box<Handled>>((file, metadata))
+        };
+        #[cfg(feature = "hyper")]
+        let opened = match tokio::task::spawn_blocking(open).await {
+            Ok(result) => result,
+            Err(_) => {
+                return error_handled(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", "open");
             }
+        };
+        #[cfg(not(feature = "hyper"))]
+        let opened = open();
+        let (file, metadata) = match opened {
+            Ok(pair) => pair,
+            Err(error) => return *error,
         };
         if !metadata.is_file() {
             return error_handled(StatusCode::NOT_FOUND, "NoSuchKey", "no such key");

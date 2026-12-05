@@ -6,6 +6,9 @@ explicitly, because a replay that compares counters across versions depends on t
 
 ## Unreleased
 
+- Native GET and Range now open and stat the object on the connection thread.
+  Hyper runs both calls together on its blocking pool.
+
 - Set TCP_NODELAY on accepted sockets so small keep-alive responses can send
   their body immediately after the headers.
 

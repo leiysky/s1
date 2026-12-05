@@ -53,7 +53,7 @@ fn to_hyper_body(body: ResBody) -> Body {
             .map_err(|never| match never {})
             .boxed_unsync(),
         ResBody::File(body) => FileBody {
-            file: Some(body.file),
+            file: Some(tokio::fs::File::from_std(body.file)),
             offset: Some(body.offset),
             remaining: body.remaining,
             bytes_per_second: body.rate,
