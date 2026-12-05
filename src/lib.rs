@@ -252,7 +252,7 @@ pub async fn serve_until(
             accepted = listener.accept(), if cfg!(feature = "hyper") || connections.len() < 256 => match accepted {
                 Ok((stream, _peer)) => {
                     if let Err(error) = stream.set_nodelay(true) {
-                        break Err(error);
+                        eprintln!("s1: warning: could not enable TCP_NODELAY: {error}");
                     }
                     let server = Arc::clone(&server);
                     let stopped = stopped.clone();
