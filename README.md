@@ -145,6 +145,21 @@ checksums. Unpack verifies the manifest before publishing the imported
 snapshot. Write archive files outside the live bucket if they should survive
 future restores.
 
+## Observe service CPU and file residency
+
+`GET /__stats?prefix=...` retains the request totals and adds cumulative process
+CPU time (user and system microseconds), response-body bytes for reads,
+and active and peak connections under `server`. A client can send
+`x-goose-attempt` and select that attempt with `&attempt=...`. The
+`by_attempt` object groups requests by label.
+
+`GET /__cache?prefix=...` reports resident pages per matching object and in
+total without counting the lookup as object traffic. On Linux, `&evict=1`
+requests eviction of clean file pages and reports residency again. Start a
+cold trial only when the after count is zero. On macOS the endpoint can
+measure residency. Eviction requests return HTTP 501 because macOS does
+not expose Linux's per-file eviction operation.
+
 ### Data-host measurement
 
 On leiysky-PC (Linux x86-64), commit `996fa29` completed the full 1 GiB fixture run on 2026-12-05 with `s1 bench --root DIR --check`. Overall acceptance failed. Rates use decimal GB/s.

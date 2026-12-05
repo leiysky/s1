@@ -16,7 +16,8 @@
 //! everything else.
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use http::Method;
@@ -197,13 +198,36 @@ pub fn request_kind(method: &Method, query: &str, ranged: bool) -> &'static str 
     }
 }
 
+type ByKey = BTreeMap<String, BTreeMap<&'static str, Totals>>;
+
+#[derive(Default, Debug)]
+struct Shard {
+    by_key: ByKey,
+    by_attempt: BTreeMap<String, ByKey>,
+}
+
 #[derive(Default, Debug)]
 pub struct Stats {
-    /// Totals per bucket-internal key, and per request type within that key. The key is
-    /// the key the client asked for (`runs/<id>/part-0.parquet`), not the URI path, so a
-    /// caller can select one run by its key prefix; a listing is recorded under the
-    /// prefix it listed.
-    by_key: Mutex<BTreeMap<String, BTreeMap<&'static str, Totals>>>,
+    shards: [Mutex<Shard>; 32],
+    sent_bytes: AtomicU64,
+    active: AtomicU64,
+    peak: AtomicU64,
+}
+
+pub(crate) struct Observation {
+    pub body_bytes: u64,
+    pub content_length: u64,
+    pub processing: Duration,
+    pub injected: Duration,
+    pub deleted_objects: u64,
+}
+
+pub(crate) struct Connection(Arc<Stats>);
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl Stats {
@@ -211,8 +235,13 @@ impl Stats {
         Self::default()
     }
 
-    /// Records one served request against its bucket key. Processing time excludes the
-    /// injected delay, which is passed separately.
+    pub(crate) fn connection(self: &Arc<Self>) -> Connection {
+        let active = self.active.fetch_add(1, Ordering::Relaxed) + 1;
+        self.peak.fetch_max(active, Ordering::Relaxed);
+        Connection(Arc::clone(self))
+    }
+
+    /// Records one served request against its bucket key.
     pub fn record(
         &self,
         kind: &'static str,
@@ -222,40 +251,99 @@ impl Stats {
         processing: Duration,
         injected: Duration,
     ) {
-        if let Ok(mut map) = self.by_key.lock() {
-            map.entry(key.to_owned())
+        self.observe(
+            kind,
+            key,
+            None,
+            Observation {
+                body_bytes,
+                content_length,
+                processing,
+                injected,
+                deleted_objects: 0,
+            },
+        );
+    }
+
+    pub(crate) fn observe(
+        &self,
+        kind: &'static str,
+        key: &str,
+        attempt: Option<&str>,
+        data: Observation,
+    ) {
+        let slot = hashcrew::xxhash::xxh3_64(key.as_bytes()) as usize % self.shards.len();
+        let mut shard = self.shards[slot]
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let record = |by_key: &mut ByKey| {
+            let totals = by_key
+                .entry(key.to_owned())
                 .or_default()
                 .entry(kind)
-                .or_default()
-                .record(kind, body_bytes, content_length, processing, injected);
+                .or_default();
+            totals.record(
+                kind,
+                data.body_bytes,
+                data.content_length,
+                data.processing,
+                data.injected,
+            );
+            totals.record_deleted(data.deleted_objects);
+        };
+        record(&mut shard.by_key);
+        if let Some(attempt) = attempt {
+            record(shard.by_attempt.entry(attempt.to_owned()).or_default());
+        }
+        if !is_write(kind) {
+            self.sent_bytes
+                .fetch_add(data.body_bytes, Ordering::Relaxed);
         }
     }
 
-    /// Records how many objects a batch request removed.
-    pub fn record_deleted(&self, deleted: u64) {
-        if deleted == 0 {
-            return;
-        }
-        if let Ok(mut map) = self.by_key.lock() {
-            map.entry(String::new())
-                .or_default()
-                .entry("delete_batch")
-                .or_default()
-                .record_deleted(deleted);
-        }
-    }
-
-    /// Totals for the keys under `prefix`, for the whole bucket when it is empty.
-    ///
-    /// Both the per-request-type totals and the overall totals are restricted to the
-    /// selected keys, so one run's source reads and its exchange reads can be separated.
+    /// Totals for the keys under `prefix`, or for the whole bucket when it is empty.
     pub fn snapshot(&self, prefix: Option<&str>) -> serde_json::Value {
-        let by_key = self
-            .by_key
-            .lock()
-            .map(|map| map.clone())
-            .unwrap_or_default();
+        self.filtered(prefix, None)
+    }
+
+    pub(crate) fn filtered(
+        &self,
+        prefix: Option<&str>,
+        attempt: Option<&str>,
+    ) -> serde_json::Value {
         let prefix = prefix.unwrap_or("");
+        let mut by_key = ByKey::new();
+        let mut attempts: BTreeMap<String, Totals> = BTreeMap::new();
+        for shard in &self.shards {
+            let shard = shard
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let selected = match attempt {
+                Some(attempt) => shard.by_attempt.get(attempt),
+                None => Some(&shard.by_key),
+            };
+            if let Some(selected) = selected {
+                by_key.extend(
+                    selected
+                        .iter()
+                        .filter(|(key, _)| key.starts_with(prefix))
+                        .map(|(key, values)| (key.clone(), values.clone())),
+                );
+            }
+            for (name, keys) in &shard.by_attempt {
+                if attempt.is_some_and(|attempt| attempt != name) {
+                    continue;
+                }
+                for (key, kinds) in keys {
+                    if key.starts_with(prefix) {
+                        let total = attempts.entry(name.clone()).or_default();
+                        for value in kinds.values() {
+                            total.merge(value);
+                        }
+                    }
+                }
+            }
+        }
 
         let mut kinds: BTreeMap<&'static str, Totals> = BTreeMap::new();
         // What each key was asked for, so a caller can tell a length probe from a read.
@@ -263,9 +351,6 @@ impl Stats {
         let mut selected: BTreeMap<String, Totals> = BTreeMap::new();
         let mut matched = Totals::default();
         for (key, per_kind) in &by_key {
-            if !key.starts_with(prefix) {
-                continue;
-            }
             let mut key_total = Totals::default();
             for (kind, totals) in per_kind {
                 if totals.requests > 0 {
@@ -296,8 +381,32 @@ impl Stats {
             "by_prefix": matched.to_json(),
             "by_key": key_json,
             "by_key_request_type": per_key_kinds,
+            "by_attempt": attempts.into_iter().map(|(name, totals)| (name, totals.to_json())).collect::<BTreeMap<_, _>>(),
+            "server": self.server(),
         })
     }
+    fn server(&self) -> serde_json::Value {
+        let cpu = process_cpu_us();
+        json!({
+            "user_cpu_us": cpu.map(|times| times.0),
+            "system_cpu_us": cpu.map(|times| times.1),
+            "bytes_sent": self.sent_bytes.load(Ordering::Relaxed),
+            "active_connections": self.active.load(Ordering::Relaxed),
+            "peak_connections": self.peak.load(Ordering::Relaxed),
+        })
+    }
+}
+
+fn process_cpu_us() -> Option<(u64, u64)> {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+    // getrusage initializes the struct when it succeeds, and its pointer is writable.
+    let status = unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) };
+    if status != 0 {
+        return None;
+    }
+    let usage = unsafe { usage.assume_init() };
+    let micros = |time: libc::timeval| time.tv_sec as u64 * 1_000_000 + time.tv_usec as u64;
+    Some((micros(usage.ru_utime), micros(usage.ru_stime)))
 }
 
 #[cfg(test)]

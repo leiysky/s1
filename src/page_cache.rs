@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Linux file-page observations used to admit cold-read benchmarks.
+//! File-page observations used to admit cold-read benchmarks.
 
 use std::fs::File;
 use std::io;
@@ -46,7 +46,7 @@ pub fn resident_pages(file: &File) -> io::Result<u64> {
         return Err(io::Error::last_os_error());
     }
     // pages contains one byte for each page in the mapped region.
-    let status = unsafe { libc::mincore(address, len, pages.as_mut_ptr()) };
+    let status = unsafe { libc::mincore(address, len, pages.as_mut_ptr().cast()) };
     let error = (status != 0).then(io::Error::last_os_error);
     // The address and length are exactly the successful mmap above.
     let unmap_status = unsafe { libc::munmap(address, len) };
@@ -61,6 +61,15 @@ pub fn resident_pages(file: &File) -> io::Result<u64> {
 
 /// Request eviction of clean pages for one open file. Observe residency afterward
 /// because the kernel treats the request as advisory.
+#[cfg(target_os = "linux")]
 pub fn evict(file: &File) -> io::Result<()> {
     rustix::fs::fadvise(file, 0, None, rustix::fs::Advice::DontNeed).map_err(Into::into)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn evict(_file: &File) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "per-file eviction is unavailable on this OS",
+    ))
 }
