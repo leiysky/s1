@@ -60,7 +60,6 @@ fn serve(
 ) -> io::Result<()> {
     let mut socket = stream.into_std()?;
     socket.set_nonblocking(false)?;
-    socket.set_nodelay(true)?;
     socket.set_write_timeout(Some(IO_TIMEOUT))?;
     let mut input = BufReader::with_capacity(64 * 1024, socket.try_clone()?);
 
