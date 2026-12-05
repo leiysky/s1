@@ -110,3 +110,20 @@ before each cold GET comparison.
 `--check` fails if the measured workload misses the acceptance thresholds.
 `--quick` uses a 64 MiB fixture and 1,000 keys. With `--quick --check`, the exit
 status checks the 80% filesystem ratios.
+
+### Data-host measurement
+
+On leiysky-PC (Linux x86-64), commit `996fa29` completed the full 1 GiB fixture run on 2026-12-05 with `s1 bench --root DIR --check`. Overall acceptance failed. Rates use decimal GB/s.
+
+| Operation | Observed | Target |
+| --- | ---: | ---: |
+| First HEAD on a 16 GB file | 0.623 ms | ≤ 1 ms |
+| Cold GET, both files verified at zero resident pages | 0.602 GB/s, 59.6% of raw | ≥ 90% of raw |
+| Hot GET | 5.017 GB/s, 46.3% of raw | ≥ 5 GB/s or ≥ 80% of raw |
+| Server CPU per GB of hot GET | 0.106 core·s | ≤ 0.100 core·s |
+| 4 MiB Range, 8 / 16 / 32 concurrent clients | 12.96 / 14.90 / 15.69 GB/s | ≥ 80% of raw at each width |
+| Range throughput relative to raw, same widths | 39.4% / 41.2% / 46.3% | ≥ 80% |
+| PUT | 1.133 GB/s | ≥ 1.5 GB/s |
+| Paginated listing of 100,000 keys | 0.475 s | ≤ 1 s |
+
+The Range client opens one TCP connection for each request. Cold GET and raw cold read each use one sample from separate inodes. These conditions matter when comparing with pooled clients or a different filesystem.
