@@ -198,9 +198,21 @@ fn cold_read(
 ) -> io::Result<Option<Value>> {
     let file = File::open(path)?;
     let check = || {
-        s1::page_cache::evict(&file)?;
-        let pages = s1::page_cache::resident_pages(&file)?;
-        require(pages == 0, "file still has resident pages after eviction")
+        // sendfile may finish before the kernel releases its last socket references.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            s1::page_cache::evict(&file)?;
+            let resident = s1::page_cache::resident_pages(&file)?;
+            if resident == 0 {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::other(format!(
+                    "{resident} pages still resident after eviction of {bytes} bytes"
+                )));
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
     };
     check()?;
     let service = timed(|| get(addr, "/bench/fixture", 200, "", bytes))?;
