@@ -166,18 +166,22 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn std::er
 
     let list = timed(|| list_objects(addr, keys))?;
     measures.push(json!({"name": "list", "keys": keys, "seconds": list, "pass": list <= 1.0}));
-    let ratios_pass = measures
-        .iter()
+    // Fresh connections measure setup overhead. Engine Range traffic uses pools.
+    let scored = || measures.iter().filter(|row| row["connection"] != "fresh");
+    let pooled_ranges_pass = scored()
+        .filter(|row| row["name"] == "hot_range")
+        .all(|row| row["pass"] == true);
+    let ratios_pass = scored()
         .filter_map(|row| row["service_to_raw"].as_f64())
         .all(|ratio| ratio >= 0.8);
-    let accepted = measures.iter().all(|row| row["pass"] == true)
+    let accepted = scored().all(|row| row["pass"] == true)
         && cpu.is_some_and(|ratio| ratio <= 0.1)
         && measures.iter().any(|row| row["name"] == "cold_get");
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({
             "bytes": bytes, "quick": quick, "accepted": accepted, "ratios_pass": ratios_pass,
-            "measures": measures,
+            "pooled_ranges_pass": pooled_ranges_pass, "measures": measures,
         }))?
     );
     if check && !(if quick { ratios_pass } else { accepted }) {

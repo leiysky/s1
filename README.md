@@ -127,3 +127,5 @@ On leiysky-PC (Linux x86-64), commit `996fa29` completed the full 1 GiB fixture 
 | Paginated listing of 100,000 keys | 0.475 s | ≤ 1 s |
 
 The Range client opens one TCP connection for each request. Cold GET and raw cold read each use one sample from separate inodes. These conditions matter when comparing with pooled clients or a different filesystem.
+
+The current benchmark also runs a persistent HTTP/1.1 connection per Range worker and reports both connection modes. Only pooled Range rows count toward acceptance. The JSON field `pooled_ranges_pass` compares all measured pooled widths with the 80% target.
