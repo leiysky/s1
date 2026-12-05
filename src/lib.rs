@@ -260,6 +260,9 @@ pub async fn serve_until(
             Some(_) = connections.join_next(), if !connections.is_empty() => {}
             accepted = listener.accept(), if cfg!(feature = "hyper") || connections.len() < 256 => match accepted {
                 Ok((stream, _peer)) => {
+                    if let Err(error) = stream.set_nodelay(true) {
+                        eprintln!("s1: warning: could not enable TCP_NODELAY: {error}");
+                    }
                     let server = Arc::clone(&server);
                     let stopped = stopped.clone();
                     let connection = server.stats.connection();
@@ -1919,6 +1922,13 @@ fn error_handled(status: StatusCode, code: &str, message: &str) -> Handled {
 
 /// Reports a file-system failure the way a storage service would.
 fn io_error_handled(error: &std::io::Error) -> Handled {
+    if error.kind() == std::io::ErrorKind::StorageFull {
+        return error_handled(
+            StatusCode::INSUFFICIENT_STORAGE,
+            "InsufficientStorage",
+            &error.to_string(),
+        );
+    }
     let status = match error.kind() {
         std::io::ErrorKind::NotFound => StatusCode::NOT_FOUND,
         std::io::ErrorKind::PermissionDenied => StatusCode::FORBIDDEN,

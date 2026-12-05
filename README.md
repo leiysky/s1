@@ -93,6 +93,8 @@ touches those is listed in `CHANGELOG.md` under the field or behaviour it affect
 Pin a tag, never a branch: a benchmark result is only reproducible if the service
 it ran against is.
 
+When the backing filesystem reports that it is full, s1 returns HTTP 507 with XML code `InsufficientStorage` and the operating system error message.
+
 ## Licence
 
 Apache-2.0.
@@ -109,7 +111,14 @@ before each cold GET comparison.
 
 `--check` fails if the measured workload misses the acceptance thresholds.
 `--quick` uses a 64 MiB fixture and 1,000 keys. With `--quick --check`, the exit
-status checks the 80% filesystem ratios.
+status checks the 80% filesystem ratios and the small Range latency limit.
+
+Both modes measure 100 serial 8 KiB and 64 KiB Range reads per size after one
+warm-up on a persistent loopback connection. The report gives p50 and p99 in
+microseconds for the complete HTTP request and for pread at matching offsets
+in the same hot file. Either HTTP median above 1 ms fails the small Range check.
+Linux also reports client CPU core-seconds per GB for hot GET and each 4 MiB
+Range width and connection mode.
 
 ## Reuse a benchmark dataset
 
@@ -167,3 +176,11 @@ On leiysky-PC (Linux x86-64), commit `996fa29` completed the full 1 GiB fixture 
 | Paginated listing of 100,000 keys | 0.475 s | ≤ 1 s |
 
 The Range client opens one TCP connection for each request. Cold GET and raw cold read each use one sample from separate inodes. These conditions matter when comparing with pooled clients or a different filesystem.
+
+The current benchmark also runs a persistent HTTP/1.1 connection per Range worker and reports both connection modes. Only pooled Range rows count toward acceptance. The JSON field `pooled_ranges_pass` compares all measured pooled widths with the 80% target.
+
+On the same host at commit `00044fd`, hot GET reached 56.2% of raw throughput.
+Pooled 4 MiB Range reached 54.2%, 54.2% and 55.4% at 8, 16 and 32 lanes.
+The complete `--check` returned 1. Both small Range checks passed. At 8 KiB,
+HTTP p50 was 460 µs and pread p50 was 4 µs. At 64 KiB they were 433 µs and
+12 µs. These are end-to-end latencies on a persistent loopback connection.
