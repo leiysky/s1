@@ -111,7 +111,14 @@ before each cold GET comparison.
 
 `--check` fails if the measured workload misses the acceptance thresholds.
 `--quick` uses a 64 MiB fixture and 1,000 keys. With `--quick --check`, the exit
-status checks the 80% filesystem ratios.
+status checks the 80% filesystem ratios and the small Range latency limit.
+
+Both modes measure 100 serial 8 KiB and 64 KiB Range reads per size after one
+warm-up on a persistent loopback connection. The report gives p50 and p99 in
+microseconds for the complete HTTP request and for pread at matching offsets
+in the same hot file. Either HTTP median above 1 ms fails the small Range check.
+Linux also reports client CPU core-seconds per GB for hot GET and each 4 MiB
+Range width and connection mode.
 
 ### Data-host measurement
 

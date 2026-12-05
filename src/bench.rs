@@ -16,7 +16,8 @@
 
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpStream};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
@@ -80,7 +81,9 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn std::er
     }
     read_file(&input, &mut dev_null, bytes)?;
     let cpu_start = cpu_seconds(server.child.id());
+    let client_start = cpu_seconds(std::process::id());
     let (hot_server, hot_total) = best(3, || get(addr, "/bench/fixture", 200, "", bytes))?;
+    let client_cpu = client_cpu_per_gb(client_start, 3 * bytes);
     let cpu_end = cpu_seconds(server.child.id());
     let hot_raw = best(3, || read_file(&input, &mut dev_null, bytes))?.0;
     let cpu = cpu_start
@@ -90,7 +93,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn std::er
         "name": "hot_get", "service_seconds": hot_server, "raw_seconds": hot_raw,
         "service_seconds_total": hot_total, "gb_per_second": bytes as f64 / hot_server / GB,
         "service_to_raw": hot_raw / hot_server,
-        "cpu_core_seconds_per_gb": cpu,
+        "cpu_core_seconds_per_gb": cpu, "client_cpu_core_seconds_per_gb": client_cpu,
         "pass": bytes as f64 / hot_server / GB >= 5.0 || hot_raw / hot_server >= 0.8,
     }));
     for lanes in lanes {
@@ -106,6 +109,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn std::er
         })?
         .0;
         for pooled in [false, true] {
+            let client_start = cpu_seconds(std::process::id());
             let served = best(3, || {
                 ranges(lanes, bytes, |blocks| {
                     let mut socket = None;
@@ -135,9 +139,14 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn std::er
             })?
             .0;
             let mut row = ratio("hot_range", bytes, raw, served, 0.8, Some(lanes));
+            row["client_cpu_core_seconds_per_gb"] =
+                json!(client_cpu_per_gb(client_start, 3 * bytes));
             row["connection"] = json!(if pooled { "pooled" } else { "fresh" });
             measures.push(row);
         }
+    }
+    for size in [8192, 65536] {
+        measures.push(small_range(addr, &input, bytes, size)?);
     }
     let put_bytes = bytes / 2;
     let served = best(3, || {
@@ -170,6 +179,9 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn std::er
     let pooled_ranges_pass = scored()
         .filter(|row| row["name"] == "hot_range")
         .all(|row| row["pass"] == true);
+    let small_ranges_pass = scored()
+        .filter(|row| row["name"] == "small_range")
+        .all(|row| row["pass"] == true);
     let ratios_pass = scored()
         .filter_map(|row| row["service_to_raw"].as_f64())
         .all(|ratio| ratio >= 0.8);
@@ -180,13 +192,67 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn std::er
         "{}",
         serde_json::to_string_pretty(&json!({
             "bytes": bytes, "quick": quick, "accepted": accepted, "ratios_pass": ratios_pass,
-            "pooled_ranges_pass": pooled_ranges_pass, "measures": measures,
+            "small_ranges_pass": small_ranges_pass, "pooled_ranges_pass": pooled_ranges_pass, "measures": measures,
         }))?
     );
-    if check && !(if quick { ratios_pass } else { accepted }) {
+    if check
+        && !(if quick {
+            ratios_pass && small_ranges_pass
+        } else {
+            accepted
+        })
+    {
         return Err("benchmark did not meet the required thresholds".into());
     }
     Ok(())
+}
+
+fn client_cpu_per_gb(start: Option<f64>, bytes: u64) -> Option<f64> {
+    Some((cpu_seconds(std::process::id())? - start?) * GB / bytes as f64)
+}
+
+fn small_range(addr: SocketAddr, path: &Path, bytes: u64, size: usize) -> io::Result<Value> {
+    let file = File::open(path)?;
+    let mut socket = connect(addr)?;
+    let mut expected = vec![0; size];
+    let mut received = vec![0; size];
+    let mut raw = Vec::new();
+    let mut service = Vec::new();
+    // One warm-up, then 100 paired requests at aligned offsets across the hot file.
+    for i in 0..=100 {
+        let offset = ((i * 7919) % (bytes / size as u64)) * size as u64;
+        let end = offset + size as u64 - 1;
+        let request = format!(
+            "GET /bench/fixture HTTP/1.1\r\nHost: {addr}\r\nRange: bytes={offset}-{end}\r\n\r\n"
+        );
+        let raw_start = Instant::now();
+        file.read_exact_at(&mut expected, offset)?;
+        let raw_elapsed = raw_start.elapsed();
+        let start = Instant::now();
+        socket.get_mut().write_all(request.as_bytes())?;
+        let (status, len) = read_head(&mut socket)?;
+        require(
+            status == 206 && len == size as u64,
+            "invalid small Range response",
+        )?;
+        socket.read_exact(&mut received)?;
+        let elapsed = start.elapsed();
+        require(received == expected, "small Range differs from pread")?;
+        if i > 0 {
+            raw.push(raw_elapsed);
+            service.push(elapsed);
+        }
+    }
+    raw.sort_unstable();
+    service.sort_unstable();
+    let micros = |d: Duration| d.as_secs_f64() * 1e6;
+    let median = |samples: &[Duration]| (samples[49] + samples[50]) / 2;
+    Ok(
+        json!({"name":"small_range", "connection":"pooled", "bytes":size, "samples":service.len(),
+        "service_p50_us":micros(median(&service)), "service_p99_us":micros(service[98]),
+        "pread_p50_us":micros(median(&raw)), "pread_p99_us":micros(raw[98]),
+        "pass":median(&service) <= Duration::from_millis(1)}),
+    )
 }
 
 fn ratio(
@@ -445,25 +511,38 @@ struct BenchServer {
 
 impl BenchServer {
     fn start(root: &Path) -> io::Result<Self> {
-        let addr = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
-        let child = Command::new(std::env::current_exe()?)
-            .arg("--root")
-            .arg(root)
-            .arg("--address")
-            .arg(addr.to_string())
-            .stdout(Stdio::null())
+        let mut child = Command::new(std::env::current_exe()?)
+            .current_dir(root)
+            .args(["--root", ".", "--address", "127.0.0.1:0"])
+            .stdout(Stdio::piped())
             .spawn()?;
-        let mut server = Self { child, addr };
-        for _ in 0..100 {
-            if request(addr, "GET", "/__stats", "", None).is_ok_and(|res| res.status == 200) {
-                return Ok(server);
+        let mut banner = String::new();
+        let mut stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
+        let address = stdout.read_line(&mut banner).and_then(|_| {
+            banner
+                .split_once(" on http://")
+                .and_then(|(_, tail)| tail.split_whitespace().next())
+                .and_then(|address| address.parse().ok())
+                .ok_or_else(|| {
+                    io::Error::other("bench server did not report its listening address")
+                })
+        });
+        match address {
+            Ok(addr) => {
+                let server = Self { child, addr };
+                let response = request(addr, "GET", "/__stats", "", None)?;
+                require(
+                    response.status == 200,
+                    "bench server readiness check failed",
+                )?;
+                Ok(server)
             }
-            if server.child.try_wait()?.is_some() {
-                break;
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                Err(error)
             }
-            thread::sleep(Duration::from_millis(20));
         }
-        Err(io::Error::other("bench server failed to start"))
     }
 }
 
