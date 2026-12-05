@@ -77,6 +77,22 @@ for more concurrency use more connections, not more servers.
   returned flat.
 - **Object versioning, lifecycle rules, tagging, ACLs.** None of them.
 
+## Installing
+
+```
+cargo install --locked --git https://github.com/leiysky/s1 --tag v0.1.1 s1
+```
+
+## Versions
+
+Changing the service means a new `v0.x.y` tag: anything that alters the `/__stats`
+fields, the endpoint behaviour or a flag defaults can change what a benchmark
+reports, so a replay record names a tag rather than a branch. Every change that
+touches those is listed in `CHANGELOG.md` under the field or behaviour it affects.
+
+Pin a tag, never a branch: a benchmark result is only reproducible if the service
+it ran against is.
+
 ## Licence
 
 Apache-2.0.

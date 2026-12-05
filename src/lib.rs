@@ -1732,23 +1732,44 @@ fn next_temporary_name() -> String {
     format!("{}-{nanos}-{ticket}", std::process::id())
 }
 
-/// A tag for an object the server did not write. The whole object is hashed once, so the
-/// value depends on the content rather than on when the file happened to change.
+/// A tag for an object the server did not write, derived from a sample of its contents
+/// and its metadata rather than from the whole file.
+///
+/// Hashing a fixture in full costs a full read before the first request can be
+/// answered: a suffix range of sixty-four kilobytes on a sixteen-gigabyte file once took
+/// fifty-one seconds and the client gave up. Two small reads and the file's own length
+/// and modification time tell one version of a fixture from another, which is all a
+/// caller deciding whether to re-read needs. Objects written through the server always
+/// carry an exact content tag.
 fn tag_of_path(path: &std::path::Path, metadata: &std::fs::Metadata) -> String {
-    let _ = metadata;
+    use std::io::Read as _;
+    use std::io::Seek as _;
+
+    const SAMPLE: u64 = 64 * 1024;
     let mut tag = ContentTag::new();
-    match std::fs::File::open(path) {
-        Ok(mut file) => {
-            use std::io::Read as _;
-            let mut buffer = vec![0_u8; 64 * 1024];
-            while let Ok(count) = file.read(&mut buffer) {
-                if count == 0 {
-                    break;
-                }
+    tag.update(&metadata.len().to_le_bytes());
+    if let Some(modified) = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+    {
+        tag.update(&modified.as_nanos().to_le_bytes());
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return String::new();
+    };
+    let mut buffer = vec![0_u8; SAMPLE as usize];
+    if let Ok(count) = file.read(&mut buffer) {
+        tag.update(&buffer[..count]);
+    }
+    // The tail catches an edit that leaves the beginning and the length alone.
+    let len = metadata.len();
+    if len > 2 * SAMPLE {
+        if file.seek(std::io::SeekFrom::End(-(SAMPLE as i64))).is_ok() {
+            if let Ok(count) = file.read(&mut buffer) {
                 tag.update(&buffer[..count]);
             }
         }
-        Err(_) => return String::new(),
     }
     tag.finish()
 }
