@@ -1,4 +1,4 @@
-// Copyright 2026 GooseDB Developers
+// Copyright 2026 s1 Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -561,10 +561,10 @@ fn read_head(body: &mut BufReader<TcpStream>) -> io::Result<(u16, u64)> {
         if line == "\r\n" {
             break;
         }
-        if let Some((name, value)) = line.split_once(':') {
-            if name.eq_ignore_ascii_case("content-length") {
-                len = value.trim().parse().map_err(io::Error::other)?;
-            }
+        if let Some((name, value)) = line.split_once(':')
+            && name.eq_ignore_ascii_case("content-length")
+        {
+            len = value.trim().parse().map_err(io::Error::other)?;
         }
     }
     Ok((status, len))

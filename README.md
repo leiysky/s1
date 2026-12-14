@@ -13,24 +13,47 @@ s1 --root /var/tmp/bench-bucket --bucket bench --address 127.0.0.1:9000
 
 ## What it speaks
 
-| request | behaviour |
-| --- | --- |
-| `GET /<bucket>/<key>` | the object; `Range` gives `206` with `Content-Range`, an unsatisfiable range `416` |
-| `HEAD /<bucket>/<key>` | the length and tag, no body |
-| `GET /<bucket>?list-type=2` | `ListObjectsV2` with `prefix`, `max-keys` and `continuation-token` |
-| `PUT /<bucket>/<key>` | upload; `If-None-Match: *` creates only if absent, `If-Match` replaces only if the tag matches, either answering `412` otherwise |
-| `DELETE /<bucket>/<key>` | remove one object; `204` whether or not it was there |
-| `POST /<bucket>?delete` | remove many objects in one request, honouring `Quiet` |
-| `POST /<bucket>/<key>?uploads` | start a multipart upload |
-| `PUT …?partNumber=N&uploadId=…` | upload one part |
-| `GET …?uploadId=…` | list the parts received so far |
-| `POST …?uploadId=…` | complete the upload; the parts are assembled and published with a rename |
-| `DELETE …?uploadId=…` | abort the upload |
+Use a path-style S3 endpoint with the configured bucket. OpenDAL 0.59.5
+exercises the [S3 compatibility checklist](docs/opendal-s3.md) against both
+the default native HTTP/1 server and the optional `hyper` transport.
 
-Writes are published by renaming a temporary file, so a half-written object is never
-visible, and a conditional write compares and renames under a per-key lock, so two
-requests racing for one key cannot both succeed. Completion validates the part tags,
-the order and the size of every part but the last, as a real store does.
+| Request | Behaviour |
+| --- | --- |
+| `HEAD /<bucket>` | Returns 200 and region `us-east-1` for the configured bucket, otherwise 404 |
+| `PUT /<bucket>` | Returns 200 on every call for the configured bucket, otherwise 409 |
+| `GET` or `HEAD /<bucket>/<key>` | Returns object headers and, for GET, the body. A single byte range gives 206 with `Content-Range`, an unsatisfiable range gives 416 |
+| `GET /<bucket>?list-type=2` | Supports `prefix`, `delimiter`, `max-keys`, `start-after`, `continuation-token` and optional `encoding-type=url` |
+| `GET /<bucket>` | Lists with the V1 `marker` cursor. With `?versions`, lists only current objects with version ID `null` |
+| `PUT /<bucket>/<key>` | Streams an object or appends at the current length with `x-amz-write-offset-bytes` |
+| `PUT /<bucket>/<dst>` with `x-amz-copy-source` | Copies from the same bucket. The URL-encoded source can start with a slash |
+| `DELETE /<bucket>/<key>` | Returns 204 even if already absent. An optional `If-Match` requires a matching live object |
+| `POST /<bucket>?delete` | Deletes an XML batch with optional per-key ETags. `Quiet` omits successes |
+| `POST /<bucket>/<key>?uploads` | Starts a multipart upload and returns an upload ID |
+| `PUT …?partNumber=N&uploadId=…` | Uploads a part or copies a source range with `x-amz-copy-source` and `x-amz-copy-source-range` |
+| `GET …?uploadId=…` | Lists uploaded parts |
+| `POST …?uploadId=…` | Checks part order, ETags and minimum sizes, then publishes the assembled object |
+| `DELETE …?uploadId=…` | Aborts the upload |
+
+Both `?uploads=` and `?delete=` work alongside other query parameters.
+PUT and part uploads accept ordinary HTTP bodies and AWS streaming frames,
+including chunk extensions and trailers. A malformed or incomplete stream
+cannot replace the previous object. Upload counters measure decoded bytes.
+
+GET and HEAD return `Content-Length`, `Content-Type`, `Accept-Ranges: bytes`,
+`Last-Modified` and an opaque ETag. Use the quoted ETag returned by the
+server for conditional requests. GET and HEAD honour `If-Match`,
+`If-None-Match`, `If-Modified-Since` and `If-Unmodified-Since`. LIST returns
+the size, ETag and modification time for each object. With `delimiter=/`,
+each nonempty subdirectory counts as one `CommonPrefixes` entry toward the
+page limit. Pass `NextContinuationToken` back as `continuation-token` until
+`IsTruncated` is false.
+
+Writes stage a complete file before publishing it atomically. For PUT, copy
+and multipart completion, `If-None-Match: *` creates only when absent and
+`If-Match` replaces only a matching version. A failed condition returns 412.
+Optional content type, encoding, disposition, cache control and `x-amz-meta-*`
+headers travel with the object using filesystem extended attributes. Storing
+custom headers requires a filesystem that supports user extended attributes.
 
 `GET /__stats?prefix=…` answers counters, not objects:
 
@@ -71,16 +94,24 @@ for more concurrency use more connections, not more servers.
 
 ## What it does not do
 
-- **Authentication.** Every request is treated as allowed. Do not expose it.
-- **Pagination beyond one page per request.** A listing is paged with `max-keys`, but
-  delimiters (`delimiter=/` and `CommonPrefixes`) are not implemented: keys are always
-  returned flat.
-- **Object versioning, lifecycle rules, tagging, ACLs.** None of them.
+- **Authentication or encryption.** Any caller can read and change the bucket.
+  Keep the server on a trusted network. It ignores signatures, ACLs, encryption
+  requests, billing and storage class settings. It does not verify checksums.
+- **Multi-bucket or virtual-host addressing.** Each process serves one bucket.
+  Keys must map to relative file paths. Empty segments, `.`, `..`, `.snapshots`,
+  and names beginning with `.tmp-` or `.multipart-` are reserved. A file and a
+  directory cannot share a path.
+- **Object history, lifecycle or tagging.** There are no historical versions,
+  delete markers or S3 Express sessions. Storage profiles only simulate timing
+  and admission. Use offline snapshots to restore a dataset.
 
 ## Installing
 
+The service builds on Rust 1.89 or newer. The locked OpenDAL test dependencies
+require Rust 1.91 or newer. Use the stable toolchain for CI checks.
+
 ```
-cargo install --locked --git https://github.com/leiysky/s1 --tag v0.1.1 s1
+cargo install --locked --git https://github.com/leiysky/s1 --tag v0.2.0 s1
 ```
 
 ## Versions
@@ -153,8 +184,9 @@ future restores.
 `GET /__stats?prefix=...` retains the request totals and adds cumulative process
 CPU time (user and system microseconds), response-body bytes for reads,
 and active and peak connections under `server`. A client can send
-`x-goose-attempt` and select that attempt with `&attempt=...`. The
-`by_attempt` object groups requests by label.
+`x-s1-attempt: run-1` and select that label with `&attempt=run-1`.
+The legacy `x-goose-attempt` header feeds the same `by_attempt` totals.
+A nonempty `x-s1-attempt` takes precedence when both are present.
 
 `GET /__cache?prefix=...` reports resident pages per matching object and in
 total without counting the lookup as object traffic. On Linux, `&evict=1`

@@ -1,4 +1,4 @@
-// Copyright 2026 GooseDB Developers
+// Copyright 2026 s1 Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -180,8 +180,8 @@ fn bucket_us(processing: Duration) -> u64 {
     micros.next_power_of_two()
 }
 
-pub fn request_kind(method: &Method, query: &str, ranged: bool) -> &'static str {
-    if query.contains("list-type=2") {
+pub fn request_kind(method: &Method, listing: bool, ranged: bool) -> &'static str {
+    if listing {
         "list"
     } else if *method == Method::HEAD {
         "head"

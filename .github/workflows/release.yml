@@ -1,0 +1,55 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: macos-latest
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - run: rustup toolchain install stable --profile minimal --target "$TARGET"
+      - run: cargo +stable build --release --locked --bin s1 --target "$TARGET"
+      - name: Package binary
+        run: |
+          tar -czf "s1-$GITHUB_REF_NAME-$TARGET.tar.gz" LICENSE README.md docs/opendal-s3.md -C "target/$TARGET/release" s1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: s1-${{ matrix.target }}
+          path: s1-*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: s1-*
+          merge-multiple: true
+      - name: Generate checksums
+        run: |
+          sha256sum "s1-$GITHUB_REF_NAME-x86_64-unknown-linux-gnu.tar.gz" \
+                    "s1-$GITHUB_REF_NAME-aarch64-apple-darwin.tar.gz" > SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            s1-*.tar.gz
+            SHA256SUMS.txt

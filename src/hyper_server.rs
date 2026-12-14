@@ -1,4 +1,4 @@
-// Copyright 2026 GooseDB Developers
+// Copyright 2026 s1 Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -307,10 +307,10 @@ impl hyper::body::Body for FileBody {
             let cumulative = self.total - self.remaining + take as u64;
             let pacing = Arc::clone(&self.accounting);
             self.pending = Some(Box::pin(async move {
-                if let Some(offset) = offset {
-                    if let Err(error) = file.seek(std::io::SeekFrom::Start(offset)).await {
-                        return (file, Err(error));
-                    }
+                if let Some(offset) = offset
+                    && let Err(error) = file.seek(std::io::SeekFrom::Start(offset)).await
+                {
+                    return (file, Err(error));
                 }
                 let mut buffer = vec![0_u8; take];
                 match file.read_exact(&mut buffer).await {

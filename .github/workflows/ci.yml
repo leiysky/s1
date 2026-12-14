@@ -16,6 +16,10 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - run: cargo +stable fmt --check
+      - run: cargo +stable clippy --all-targets -- -D warnings
+      - run: cargo +stable clippy --all-targets --features hyper -- -D warnings
       - run: cargo +stable test --locked
       - run: cargo +stable test --locked --features hyper
       - name: Object service microbenchmark
@@ -24,3 +28,11 @@ jobs:
           cargo +stable run --release --locked -- bench --root "$RUNNER_TEMP" --quick > "$RUNNER_TEMP/s1-bench.json"
           cat "$RUNNER_TEMP/s1-bench.json"
           jq -e '.small_ranges_pass == true' "$RUNNER_TEMP/s1-bench.json"
+
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - run: rustup toolchain install 1.89.0 --profile minimal
+      - run: cargo +1.89.0 build --locked
+      - run: cargo +1.89.0 build --locked --features hyper
