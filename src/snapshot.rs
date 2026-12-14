@@ -1,4 +1,4 @@
-// Copyright 2026 GooseDB Developers
+// Copyright 2026 s1 Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -19,6 +19,7 @@ use std::fs::{self, File};
 use std::io::{self, Read as _};
 use std::path::{Component, Path, PathBuf};
 
+use crate::metadata;
 use hashcrew::xxhash::Xxh3_128;
 use serde::{Deserialize, Serialize};
 use tempfile::{NamedTempFile, TempDir};
@@ -114,10 +115,11 @@ fn list(root: &Path) -> io::Result<Vec<String>> {
     let mut names = Vec::new();
     for entry in entries {
         let entry = entry?;
-        if let Ok(name) = entry.file_name().into_string() {
-            if entry.file_type()?.is_dir() && validate_name(&name).is_ok() {
-                names.push(name);
-            }
+        if let Ok(name) = entry.file_name().into_string()
+            && entry.file_type()?.is_dir()
+            && validate_name(&name).is_ok()
+        {
+            names.push(name);
         }
     }
     names.sort_unstable();
@@ -280,7 +282,7 @@ fn clone_object(source: &Path, dest: &Path) -> io::Result<()> {
         let clone = rustix::fs::ioctl_ficlone(&output, &input);
         drop(output);
         if clone.is_ok() {
-            return Ok(());
+            return metadata::save(dest, &metadata::load(&input)?);
         }
         fs::remove_file(dest)?;
     }
@@ -312,6 +314,8 @@ struct Manifest {
     format: u32,
     name: String,
     objects: BTreeMap<String, Digest>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    headers: BTreeMap<String, metadata::Fields>,
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
@@ -363,6 +367,7 @@ fn pack(root: &Path, name: &str, output: &Path) -> io::Result<()> {
         format: FORMAT,
         name: name.to_owned(),
         objects: BTreeMap::new(),
+        headers: BTreeMap::new(),
     };
     let mut archive = tar::Builder::new(staged.as_file_mut());
     walk(&snapshot, Path::new(""), &mut |key, is_dir| {
@@ -371,6 +376,12 @@ fn pack(root: &Path, name: &str, output: &Path) -> io::Result<()> {
             return archive.append_dir(destination, snapshot.join(key));
         }
         let source = File::open(snapshot.join(key))?;
+        let fields = metadata::load(&source)?;
+        if !fields.is_empty() {
+            manifest
+                .headers
+                .insert(key.to_string_lossy().into_owned(), fields);
+        }
         let mut data = Hashed::new(source);
         let mut header = tar::Header::new_gnu();
         header.set_metadata(&data.reader.metadata()?);
@@ -439,6 +450,12 @@ fn unpack(root: &Path, input: &Path) -> io::Result<()> {
     validate_name(&manifest.name)?;
     if manifest.format != FORMAT || manifest.objects != objects {
         return Err(invalid_bundle());
+    }
+    for (key, fields) in manifest.headers {
+        if !objects.contains_key(&key) {
+            return Err(invalid_bundle());
+        }
+        metadata::save(&data_dir.join(key), &fields)?;
     }
     publish(staged, &directory, &manifest.name)
 }
@@ -509,6 +526,8 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         fs::create_dir(root.path().join("tables")).unwrap();
         fs::write(root.path().join("tables/data"), b"original").unwrap();
+        let fields = metadata::Fields::from([("content-type".to_owned(), "text/plain".to_owned())]);
+        metadata::save(&root.path().join("tables/data"), &fields).unwrap();
         create(root.path(), "baseline").unwrap();
         assert_eq!(list(root.path()).unwrap(), vec!["baseline"]);
 
@@ -536,6 +555,10 @@ mod tests {
             b"original"
         );
 
+        assert_eq!(
+            metadata::load(&File::open(other.path().join("tables/data")).unwrap()).unwrap(),
+            fields
+        );
         let mut data = fs::read(&bundle).unwrap();
         let offset = data
             .windows(b"original".len())

@@ -1,4 +1,4 @@
-// Copyright 2026 GooseDB Developers
+// Copyright 2026 s1 Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -127,7 +127,9 @@ impl Epoch {
     fn sample(&self, connection: u64, ordinal: u64) -> u64 {
         let mut bytes = [0; 24];
         for (slot, value) in bytes
-            .chunks_exact_mut(8)
+            .as_chunks_mut::<8>()
+            .0
+            .iter_mut()
             .zip([self.seed, connection, ordinal])
         {
             slot.copy_from_slice(&value.to_le_bytes());
@@ -284,7 +286,7 @@ mod tests {
             (String::new(), true),
             Instant::now() + Duration::from_secs(2),
         );
-        let server = Server {
+        let server = Arc::new(Server {
             config: Config {
                 bucket: "bench".into(),
                 root: root.path().into(),
@@ -296,7 +298,7 @@ mod tests {
             previous_profiles: Default::default(),
             next_connection: Default::default(),
             key_locks: std::array::from_fn(|_| Mutex::new(())),
-        };
+        });
         let body = http_body_util::Full::new(bytes::Bytes::from_static(b"replacement"))
             .map_err(|never| match never {})
             .boxed_unsync();

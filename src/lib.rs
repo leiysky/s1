@@ -1,4 +1,4 @@
-// Copyright 2026 GooseDB Developers
+// Copyright 2026 s1 Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -36,20 +36,26 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use http::{Method, Request, Response, StatusCode, header};
-use http_body_util::BodyExt;
+use http::{HeaderMap, Method, Request, Response, StatusCode, header};
 use tokio::net::TcpListener;
 
+mod aws_chunked;
+mod copy;
 #[cfg(feature = "hyper")]
 mod hyper_server;
+mod listing;
+mod metadata;
 #[cfg(not(feature = "hyper"))]
 mod native;
 pub mod page_cache;
 mod profile;
 pub mod snapshot;
 mod stats;
+
+use listing::ListingPage;
 pub use profile::{Overload, StorageProfile};
 
+type Params = BTreeMap<String, String>;
 type ReqBody = http_body_util::combinators::UnsyncBoxBody<Bytes, std::io::Error>;
 
 enum ResBody {
@@ -363,34 +369,30 @@ impl Server {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     }
     async fn handle(
-        &self,
+        self: &Arc<Self>,
         request: Request<ReqBody>,
         connection: u64,
         ordinal: u64,
     ) -> Response<ResBody> {
-        let method = request.method().clone();
-        let path = request.uri().path().to_owned();
-        let query = request.uri().query().unwrap_or("").to_owned();
-        let range = request
-            .headers()
-            .get(header::RANGE)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
-
+        let (request, body) = request.into_parts();
+        let method = request.method;
+        let headers = &request.headers;
+        let path = request.uri.path();
+        let query = request.uri.query().unwrap_or_default();
         if path == "/__stats" {
             // Statistics lookups are not object traffic: they are answered directly and
             // never counted, so a client cannot pollute its own numbers.
-            return self.stats_response(&query).response;
+            return self.stats_response(query).response;
         }
         if path == "/__cache" && method == Method::GET {
-            return self.cache_response(&query).await.response;
+            return self.cache_response(query).await.response;
         }
         if path == "/__profile" {
             let mut current = self.profile.write().unwrap();
             match method {
                 Method::GET => {}
                 Method::PUT => {
-                    let params = parse_query(&query);
+                    let params = parse_query(query);
                     let Ok(name) = params.get("name").map_or("", String::as_str).parse() else {
                         return error_handled(
                             StatusCode::BAD_REQUEST,
@@ -441,8 +443,12 @@ impl Server {
             Arc::clone(&active)
         };
         let rate = epoch.bandwidth(connection);
-        let key = if query.contains("list-type=2") {
-            parse_query(&query).remove("prefix").unwrap_or_default()
+        let params = parse_query(query);
+        let bucket = path.trim_matches('/');
+        let bucket_request = !bucket.contains('/');
+        let listing = method == Method::GET && bucket_request;
+        let key = if listing {
+            params.get("prefix").cloned().unwrap_or_default()
         } else {
             percent_decode(
                 path.trim_start_matches('/')
@@ -465,14 +471,14 @@ impl Server {
         } else {
             profile::sleep(wait).await
         };
-        let attempt = request
-            .headers()
-            .get("x-goose-attempt")
-            .and_then(|value| value.to_str().ok())
-            .filter(|value| !value.is_empty())
+        let attempt = ["x-s1-attempt", "x-goose-attempt"]
+            .into_iter()
+            .filter_map(|name| header_str(headers, name))
+            .find(|v| !v.is_empty())
             .map(str::to_owned);
-        // A ranged read is its own request type: it transfers a different amount.
-        let request_kind = stats::request_kind(&method, &query, range.is_some());
+        let request_kind =
+            stats::request_kind(&method, listing, headers.contains_key(header::RANGE));
+        let upload = params.get("uploadId");
         let mut handled = if admission.is_none() {
             let mut rejected = error_handled(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -481,45 +487,55 @@ impl Server {
             );
             rejected.stats_key = key;
             rejected
-        } else if method == Method::GET && query.contains("list-type=2") {
-            self.list_objects(&path, &query).await
-        } else if method == Method::GET && query.contains("uploadId=") {
-            // Listing the parts of an upload, which is a read of the upload rather than
-            // of the object: it has to be decided before a plain read is looked at.
-            self.list_parts(&path, &query).await
-        } else if method == Method::HEAD {
-            self.head_object(&path).await
-        } else if method == Method::GET {
+        } else if params.get("versionId").is_some_and(|v| v != "null") {
+            error_handled(StatusCode::NOT_FOUND, "NoSuchVersion", "no such version")
+        } else if upload.is_some_and(|id| {
+            id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        }) {
+            error_handled(StatusCode::NOT_FOUND, "NoSuchUpload", "no such upload")
+        } else if bucket_request && (method == Method::HEAD || method == Method::PUT) {
+            self.bucket_request(bucket, method == Method::PUT, body)
+                .await
+        } else if listing {
+            self.list_objects(bucket, &params).await
+        } else if method == Method::GET
+            && let Some(id) = upload
+        {
+            self.list_parts(path, id).await
+        } else if read {
             self.get_object(
-                &path,
-                range.as_deref(),
+                path,
+                headers,
+                &params,
                 started,
-                injected,
                 rate,
                 request_kind,
                 attempt.clone(),
             )
             .await
-        } else if method == Method::PUT && query.contains("uploadId=") {
-            let (_, body) = request.into_parts();
-            self.upload_part(&path, &query, body, rate).await
+        } else if method == Method::PUT
+            && let Some(id) = upload
+        {
+            self.upload_part(path, id, &params, headers, body, rate)
+                .await
+        } else if method == Method::PUT && headers.contains_key("x-amz-copy-source") {
+            self.copy_object(path, headers).await
         } else if method == Method::PUT {
-            let (parts, body) = request.into_parts();
-            self.put_object(&path, &parts.headers, body, rate).await
-        } else if method == Method::POST && query == "delete" {
-            // A batch delete names its keys in the body, so the path carries only the
-            // bucket: it has to be answered before an object key is looked for.
-            let (_, body) = request.into_parts();
-            self.delete_objects(&path, body).await
-        } else if method == Method::POST && query == "uploads" {
-            self.initiate_multipart(&path).await
-        } else if method == Method::POST && query.contains("uploadId=") {
-            let (_, body) = request.into_parts();
-            self.complete_multipart(&path, &query, body).await
-        } else if method == Method::DELETE && query.contains("uploadId=") {
-            self.abort_multipart(&path, &query).await
+            self.put_object(path, headers, body, rate).await
+        } else if method == Method::POST && params.contains_key("delete") {
+            self.delete_objects(path, body).await
+        } else if method == Method::POST && params.contains_key("uploads") {
+            self.initiate_multipart(path, headers).await
+        } else if method == Method::POST
+            && let Some(id) = upload
+        {
+            self.complete_multipart(path, id, headers, body).await
+        } else if method == Method::DELETE
+            && let Some(id) = upload
+        {
+            self.abort_multipart(path, id).await
         } else if method == Method::DELETE {
-            self.delete_object(&path).await
+            self.delete_object(path, headers).await
         } else {
             error_handled(
                 StatusCode::NOT_IMPLEMENTED,
@@ -527,6 +543,10 @@ impl Server {
                 "operation is not supported",
             )
         };
+        if method == Method::HEAD {
+            handled.body_bytes = 0;
+            *handled.response.body_mut() = full(Bytes::new());
+        }
         if read && !wait.is_zero() {
             let processing = started.elapsed().saturating_sub(handled.injected);
             // The zero-profile measurement includes the handler's own work.
@@ -580,13 +600,45 @@ impl Server {
         handled.response
     }
 
+    async fn bucket_request(&self, bucket: &str, create: bool, mut body: ReqBody) -> Handled {
+        use http_body_util::BodyExt as _;
+        if create {
+            // SDKs may send a CreateBucketConfiguration document.
+            while let Some(frame) = body.frame().await {
+                if frame.is_err() {
+                    return error_handled(
+                        StatusCode::BAD_REQUEST,
+                        "IncompleteBody",
+                        "incomplete bucket request",
+                    );
+                }
+            }
+        }
+        if bucket != self.config.bucket {
+            if create {
+                return error_handled(
+                    StatusCode::CONFLICT,
+                    "BucketAlreadyExists",
+                    "only the configured bucket is available",
+                );
+            }
+            return error_handled(StatusCode::NOT_FOUND, "NoSuchBucket", "unknown bucket");
+        }
+        let response = Response::builder()
+            .header("x-amz-bucket-region", "us-east-1")
+            .header(header::CONTENT_LENGTH, 0)
+            .body(full(Bytes::new()))
+            .unwrap();
+        Handled::plain(response, 0, 0)
+    }
+
     /// Creates or replaces an object. The body streams to a temporary file next to the
     /// target. A conditional create publishes only to a free name. A conditional
     /// replacement compares the current version and publishes under the key lock.
     async fn put_object(
         &self,
         request_path: &str,
-        headers: &http::HeaderMap,
+        headers: &HeaderMap,
         body: ReqBody,
         rate: u64,
     ) -> Handled {
@@ -595,20 +647,21 @@ impl Server {
             Err(handled) => return *handled,
         };
         let injected = self.inject_latency().await;
-        let if_none_match = headers
-            .get(header::IF_NONE_MATCH)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
-        let if_match = headers
-            .get(header::IF_MATCH)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
+        let if_none_match = header_str(headers, "if-none-match");
+        let if_match = header_str(headers, "if-match");
+        let Ok(offset) = header_str(headers, "x-amz-write-offset-bytes")
+            .map(str::parse::<u64>)
+            .transpose()
+        else {
+            return error_handled(
+                StatusCode::BAD_REQUEST,
+                "InvalidWriteOffset",
+                "invalid write offset",
+            );
+        };
         // Only `*` is understood here; silently treating another value as `*` would
         // create an object a caller expected to be refused.
-        if if_none_match
-            .as_deref()
-            .is_some_and(|value| value.trim() != "*")
-        {
+        if if_none_match.is_some_and(|value| value.trim() != "*") {
             return error_handled(
                 StatusCode::BAD_REQUEST,
                 "InvalidRequest",
@@ -631,7 +684,7 @@ impl Server {
         }
         let temporary = parent.join(format!(".tmp-{}", next_temporary_name()));
         let (written, metadata, write_injected) = match write_body_to(
-            body,
+            aws_chunked::decode(headers, body),
             &temporary,
             self.config.faults.put_fail_after_bytes,
             profile::rate(rate, self.config.faults.write_bytes_per_second),
@@ -651,32 +704,48 @@ impl Server {
             }
         };
 
-        let published = if if_none_match.is_some() {
-            match create_object(&temporary, &path) {
-                Ok(()) => Ok(true),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-                Err(error) => Err(error),
+        let fields = metadata::capture(headers);
+        let (append_tag, metadata) = if let Some(offset) = offset {
+            match copy::stage_append(path.clone(), temporary.clone(), offset, fields).await {
+                Ok(pair) => pair,
+                Err(h) => {
+                    let _ = std::fs::remove_file(&temporary);
+                    let mut h = *h;
+                    h.stats_key = key;
+                    h.injected = injected + write_injected;
+                    h.body_bytes = written;
+                    h.content_length = written;
+                    return h;
+                }
             }
         } else {
+            if let Err(e) = metadata::save(&temporary, &fields) {
+                let _ = std::fs::remove_file(&temporary);
+                return io_error_handled(&e);
+            }
+            (None, metadata)
+        };
+        let publish = || {
             let _guard = self.key_lock(&key);
-            let allowed = match if_match.as_deref() {
-                Some(expected) => match std::fs::metadata(&path) {
-                    Ok(current) => current.is_file() && metadata_tag(&current) == expected,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-                    Err(error) => {
-                        let _ = std::fs::remove_file(&temporary);
-                        return io_error_handled(&error);
-                    }
-                },
-                None => true,
-            };
-            if allowed {
+            if offset.is_some()
+                && !metadata::may_replace(&path, append_tag.as_deref(), append_tag.is_none())?
+            {
+                return Ok(false);
+            }
+            if if_none_match.is_some() && if_match.is_none() {
+                return match create_object(&temporary, &path) {
+                    Ok(()) => Ok(true),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+                    Err(error) => Err(error),
+                };
+            }
+            if metadata::may_replace(&path, if_match, if_none_match.is_some())? {
                 std::fs::rename(&temporary, &path).map(|()| true)
             } else {
                 Ok(false)
             }
         };
-        let published = match published {
+        let published = match publish() {
             Ok(true) => true,
             Ok(false) => {
                 let _ = std::fs::remove_file(&temporary);
@@ -689,14 +758,11 @@ impl Server {
         };
 
         if !published {
-            let response = Response::builder()
-                .status(StatusCode::PRECONDITION_FAILED)
-                .header(header::CONTENT_LENGTH, 0)
-                .body(full(Bytes::new()))
-                .expect("valid response");
             // The loser uploaded its whole body before it could be refused, so those
             // bytes are reported: they are traffic the store really served.
-            let mut handled = Handled::plain(response, written, written);
+            let mut handled = precondition_failed();
+            handled.body_bytes = written;
+            handled.content_length = written;
             // A lost race is its own request type, so the number of conflicts is visible
             // without reading through the successes.
             handled.stats_key = key;
@@ -708,6 +774,7 @@ impl Server {
         let response = Response::builder()
             .status(StatusCode::OK)
             .header(header::ETAG, metadata_tag(&metadata))
+            .header("x-amz-object-size", metadata.len())
             .header(header::CONTENT_LENGTH, 0)
             .body(full(Bytes::new()))
             .expect("valid response");
@@ -721,7 +788,7 @@ impl Server {
     }
 
     /// Starts a multipart upload and returns the identifier its parts are sent under.
-    async fn initiate_multipart(&self, request_path: &str) -> Handled {
+    async fn initiate_multipart(&self, request_path: &str, headers: &HeaderMap) -> Handled {
         let (path, key) = match self.object_path(request_path) {
             Ok(found) => found,
             Err(handled) => return *handled,
@@ -733,22 +800,17 @@ impl Server {
         if let Err(error) = tokio::fs::create_dir_all(staging.join("parts")).await {
             return io_error_handled(&error);
         }
+        if let Err(e) = metadata::save(&staging, &metadata::capture(headers)) {
+            let _ = tokio::fs::remove_dir_all(&staging).await;
+            return io_error_handled(&e);
+        }
         let body = format!(
             r#"<?xml version="1.0" encoding="UTF-8"?><InitiateMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Bucket>{}</Bucket><Key>{}</Key><UploadId>{}</UploadId></InitiateMultipartUploadResult>"#,
             escape(&self.config.bucket),
             escape(&key),
             escape(&upload_id)
         );
-        let length = body.len() as u64;
-        let response = Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, "application/xml")
-            .header(header::CONTENT_LENGTH, length)
-            .body(full(Bytes::from(body)))
-            .expect("valid response");
-        let mut handled = Handled::plain(response, length, length);
-        handled.stats_key = key;
-        handled.injected = injected;
+        let mut handled = xml_response(body, key, injected);
         handled.kind_override = Some("multipart_init");
         handled
     }
@@ -756,9 +818,11 @@ impl Server {
     /// Receives one part. Each part is its own request type in the statistics, so the
     /// cost of a part can be told from the cost of the completion.
     async fn upload_part(
-        &self,
+        self: &Arc<Self>,
         request_path: &str,
-        query: &str,
+        upload_id: &str,
+        params: &Params,
+        headers: &HeaderMap,
         body: ReqBody,
         rate: u64,
     ) -> Handled {
@@ -767,14 +831,6 @@ impl Server {
             Err(handled) => return *handled,
         };
         let injected = self.inject_latency().await;
-        let params = parse_query(query);
-        let Some(upload_id) = params.get("uploadId") else {
-            return error_handled(
-                StatusCode::BAD_REQUEST,
-                "InvalidRequest",
-                "missing uploadId",
-            );
-        };
         let Some(number) = params
             .get("partNumber")
             .and_then(|value| value.parse::<u32>().ok())
@@ -792,15 +848,18 @@ impl Server {
                 "part numbers run from 1 to 10000",
             );
         }
-        let staging = self.staging_for(&path, upload_id);
+        let staging = staging_root(&path, upload_id);
         if tokio::fs::metadata(&staging).await.is_err() {
             return error_handled(StatusCode::NOT_FOUND, "NoSuchUpload", "no such upload");
         }
         let parts = staging.join("parts");
         let part = parts.join(format!("{number:05}"));
+        if headers.contains_key("x-amz-copy-source") {
+            return self.copy_to(part, key, headers, true, injected).await;
+        }
         let temporary = parts.join(format!(".tmp-{}", next_temporary_name()));
         let (written, metadata, waited) = match write_body_to(
-            body,
+            aws_chunked::decode(headers, body),
             &temporary,
             self.config.faults.put_fail_after_bytes,
             profile::rate(rate, self.config.faults.write_bytes_per_second),
@@ -825,6 +884,7 @@ impl Server {
         let response = Response::builder()
             .status(StatusCode::OK)
             .header(header::ETAG, metadata_tag(&metadata))
+            .header("x-amz-object-size", metadata.len())
             .header(header::CONTENT_LENGTH, 0)
             .body(full(Bytes::new()))
             .expect("valid response");
@@ -838,21 +898,19 @@ impl Server {
     /// Finishes a multipart upload. The parts are copied into one file and published with
     /// a rename; the staging directory is claimed inside the key's lock, so of two
     /// completions racing for the same upload only one can succeed.
-    async fn complete_multipart(&self, request_path: &str, query: &str, body: ReqBody) -> Handled {
+    async fn complete_multipart(
+        &self,
+        request_path: &str,
+        upload_id: &str,
+        headers: &HeaderMap,
+        body: ReqBody,
+    ) -> Handled {
         let (path, key) = match self.object_path(request_path) {
             Ok(found) => found,
             Err(handled) => return *handled,
         };
         let injected = self.inject_latency().await;
-        let params = parse_query(query);
-        let Some(upload_id) = params.get("uploadId") else {
-            return error_handled(
-                StatusCode::BAD_REQUEST,
-                "InvalidRequest",
-                "missing uploadId",
-            );
-        };
-        let staging = self.staging_for(&path, upload_id);
+        let staging = staging_root(&path, upload_id);
         if tokio::fs::metadata(&staging).await.is_err() {
             // The upload is unknown, finished or aborted; a completion for it cannot
             // create an object from nothing.
@@ -898,9 +956,29 @@ impl Server {
                 Err(handled) => return *handled,
             };
 
+        let fields = std::fs::File::open(&staging).and_then(|f| metadata::load(&f));
+        if let Err(e) = fields.and_then(|f| metadata::save(&temporary, &f)) {
+            let _ = std::fs::remove_file(&temporary);
+            return if e.kind() == std::io::ErrorKind::NotFound {
+                error_handled(
+                    StatusCode::NOT_FOUND,
+                    "NoSuchUpload",
+                    "the upload is finished",
+                )
+            } else {
+                io_error_handled(&e)
+            };
+        }
         let claimed = staging.with_extension("claimed");
         let published = {
             let _guard = self.key_lock(&key);
+            if let Err(mut refused) = check_destination(&path, headers) {
+                let _ = std::fs::remove_file(&temporary);
+                refused.kind_override = Some("multipart_rejected");
+                refused.stats_key = key;
+                refused.injected = injected;
+                return *refused;
+            }
             std::fs::rename(&staging, &claimed).map(|()| std::fs::rename(&temporary, &path))
         };
         match published {
@@ -924,40 +1002,27 @@ impl Server {
         let tag = metadata_tag(&metadata);
 
         let body = format!(
-            r#"<?xml version="1.0" encoding="UTF-8"?><CompleteMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Key>{}</Key><ETag>{}</ETag></CompleteMultipartUploadResult>"#,
+            r#"<?xml version="1.0" encoding="UTF-8"?><CompleteMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Bucket>{}</Bucket><Key>{}</Key><ETag>{}</ETag></CompleteMultipartUploadResult>"#,
+            escape(&self.config.bucket),
             escape(&key),
             escape(&tag)
         );
-        let length = body.len() as u64;
-        let response = Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, "application/xml")
-            .header(header::CONTENT_LENGTH, length)
-            .body(full(Bytes::from(body)))
-            .expect("valid response");
-        let mut handled = Handled::plain(response, length, length);
-        handled.stats_key = key;
-        handled.injected = injected;
+        let mut handled = xml_response(body, key, injected);
+        let headers = handled.response.headers_mut();
+        headers.insert(header::ETAG, tag.parse().expect("valid tag"));
+        headers.insert("x-amz-object-size", metadata.len().into());
         handled.kind_override = Some("multipart_complete");
         handled
     }
 
     /// Drops an upload and everything already received for it.
-    async fn abort_multipart(&self, request_path: &str, query: &str) -> Handled {
+    async fn abort_multipart(&self, request_path: &str, upload_id: &str) -> Handled {
         let (path, key) = match self.object_path(request_path) {
             Ok(found) => found,
             Err(handled) => return *handled,
         };
         let injected = self.inject_latency().await;
-        let params = parse_query(query);
-        let Some(upload_id) = params.get("uploadId") else {
-            return error_handled(
-                StatusCode::BAD_REQUEST,
-                "InvalidRequest",
-                "missing uploadId",
-            );
-        };
-        let staging = self.staging_for(&path, upload_id);
+        let staging = staging_root(&path, upload_id);
         let _ = tokio::fs::remove_dir_all(&staging).await;
         let response = Response::builder()
             .status(StatusCode::NO_CONTENT)
@@ -972,61 +1037,45 @@ impl Server {
     }
 
     /// Reports the parts received so far for an upload.
-    async fn list_parts(&self, request_path: &str, query: &str) -> Handled {
+    async fn list_parts(&self, request_path: &str, upload_id: &str) -> Handled {
         let (path, key) = match self.object_path(request_path) {
             Ok(found) => found,
             Err(handled) => return *handled,
         };
         let injected = self.inject_latency().await;
-        let params = parse_query(query);
-        let Some(upload_id) = params.get("uploadId") else {
-            return error_handled(
-                StatusCode::BAD_REQUEST,
-                "InvalidRequest",
-                "missing uploadId",
-            );
-        };
-        let staging = self.staging_for(&path, upload_id);
+        let staging = staging_root(&path, upload_id);
         let mut parts = Vec::new();
-        if let Ok(mut entries) = tokio::fs::read_dir(staging.join("parts")).await {
-            while let Ok(Some(entry)) = entries.next_entry().await {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                let Ok(number) = name.parse::<u32>() else {
-                    continue;
-                };
-                let size = entry.metadata().await.map(|meta| meta.len()).unwrap_or(0);
-                parts.push((number, size));
+        let mut entries = match tokio::fs::read_dir(staging.join("parts")).await {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return error_handled(StatusCode::NOT_FOUND, "NoSuchUpload", "no such upload");
+            }
+            Err(e) => return io_error_handled(&e),
+        };
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            if let Ok(number) = entry.file_name().to_string_lossy().parse::<u32>()
+                && let Ok(meta) = entry.metadata().await
+            {
+                parts.push((number, meta));
             }
         }
-        parts.sort();
+        parts.sort_unstable_by_key(|(n, _)| *n);
         let mut body = format!(
             r#"<?xml version="1.0" encoding="UTF-8"?><ListPartsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Bucket>{}</Bucket><Key>{}</Key><UploadId>{}</UploadId>"#,
             escape(&self.config.bucket),
             escape(&key),
             escape(upload_id)
         );
-        for (number, size) in &parts {
+        for (number, meta) in &parts {
             body.push_str(&format!(
-                "<Part><PartNumber>{number}</PartNumber><Size>{size}</Size></Part>"
+                "<Part><PartNumber>{number}</PartNumber><Size>{}</Size><ETag>{}</ETag><LastModified>{}</LastModified></Part>",
+                meta.len(), metadata_tag(meta), iso8601(metadata::modified(meta)),
             ));
         }
         body.push_str("</ListPartsResult>");
-        let length = body.len() as u64;
-        let response = Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, "application/xml")
-            .header(header::CONTENT_LENGTH, length)
-            .body(full(Bytes::from(body)))
-            .expect("valid response");
-        let mut handled = Handled::plain(response, length, length);
-        handled.stats_key = key;
-        handled.injected = injected;
+        let mut handled = xml_response(body, key, injected);
         handled.kind_override = Some("multipart_list");
         handled
-    }
-
-    fn staging_for(&self, path: &std::path::Path, upload_id: &str) -> PathBuf {
-        staging_root(path, upload_id)
     }
 
     /// Removes several objects in one request, which is how a client tidies up a run:
@@ -1041,54 +1090,62 @@ impl Server {
             Ok(body) => body,
             Err(handled) => return *handled,
         };
-        let keys = keys_in_delete(&request_body);
-        if keys.is_empty() || keys.iter().any(|key| !valid_object_key(key)) {
+        let Ok(DeleteRequest::Delete { quiet, objects }) =
+            quick_xml::de::from_reader(request_body.as_slice())
+        else {
+            return error_handled(
+                StatusCode::BAD_REQUEST,
+                "MalformedXML",
+                "invalid delete request",
+            );
+        };
+        if objects.is_empty() || objects.iter().any(|o| !valid_object_key(&o.key)) {
             return error_handled(
                 StatusCode::BAD_REQUEST,
                 "MalformedXML",
                 "the request must name valid object keys",
             );
         }
-        let quiet = String::from_utf8_lossy(&request_body).contains("<Quiet>true</Quiet>");
-
         let mut removed = 0_u64;
         let mut deleted = String::new();
-        for key in &keys {
-            // The same key lock a write uses, so a delete cannot interleave with a
-            // conditional write to that key.
-            {
-                let _guard = self.key_lock(key);
-                let path =
-                    self.config
-                        .root
-                        .join(key.split('/').fold(PathBuf::new(), |mut acc, part| {
-                            acc.push(part);
-                            acc
-                        }));
-                match std::fs::remove_file(&path) {
-                    Ok(()) => removed += 1,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => return io_error_handled(&error),
+        for object in objects {
+            let key = object.key;
+            let path = self.config.root.join(&key);
+            let _guard = self.key_lock(&key);
+            let version = object.version_id.as_deref();
+            let result = if version.is_some_and(|v| v != "null") {
+                Err("NoSuchVersion")
+            } else {
+                match metadata::may_replace(&path, object.etag.as_deref(), false) {
+                    Ok(true) => match std::fs::remove_file(&path) {
+                        Ok(()) => {
+                            removed += 1;
+                            Ok(())
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                        Err(_) => Err("InternalError"),
+                    },
+                    Ok(false) => Err("PreconditionFailed"),
+                    Err(_) => Err("InternalError"),
                 }
-            }
-            if !quiet {
-                deleted.push_str(&format!("<Deleted><Key>{}</Key></Deleted>", escape(key)));
+            };
+            if let Err(code) = result {
+                let version = version
+                    .map(|v| format!("<VersionId>{}</VersionId>", escape(v)))
+                    .unwrap_or_default();
+                deleted.push_str(&format!(
+                    "<Error><Key>{}</Key>{version}<Code>{code}</Code><Message>delete failed</Message></Error>",
+                    escape(&key),
+                ));
+            } else if !quiet {
+                deleted.push_str(&format!("<Deleted><Key>{}</Key></Deleted>", escape(&key)));
             }
         }
 
         let body = format!(
             r#"<?xml version="1.0" encoding="UTF-8"?><DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">{deleted}</DeleteResult>"#
         );
-        let length = body.len() as u64;
-        let response = Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, "application/xml")
-            .header(header::CONTENT_LENGTH, length)
-            .body(full(Bytes::from(body)))
-            .expect("valid response");
-        let mut handled = Handled::plain(response, length, length);
-        handled.stats_key = String::new();
-        handled.injected = injected;
+        let mut handled = xml_response(body, String::new(), injected);
         handled.kind_override = Some("delete_batch");
         handled.deleted_objects = removed;
         handled
@@ -1096,7 +1153,7 @@ impl Server {
 
     /// Removes an object. Deleting something that is not there succeeds, as in S3, so a
     /// caller retrying a delete does not fail on its own success.
-    async fn delete_object(&self, request_path: &str) -> Handled {
+    async fn delete_object(&self, request_path: &str, headers: &HeaderMap) -> Handled {
         let (path, key) = match self.object_path(request_path) {
             Ok(found) => found,
             Err(handled) => return *handled,
@@ -1104,6 +1161,11 @@ impl Server {
         let injected = self.inject_latency().await;
         {
             let _guard = self.key_lock(&key);
+            if let Err(mut h) = check_destination(&path, headers) {
+                h.stats_key = key;
+                h.injected = injected;
+                return *h;
+            }
             match std::fs::remove_file(&path) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -1191,40 +1253,6 @@ impl Server {
         Ok((self.config.root.join(decoded.clone()), decoded))
     }
 
-    async fn head_object(&self, request_path: &str) -> Handled {
-        let (path, key) = match self.object_path(request_path) {
-            Ok(found) => found,
-            Err(handled) => return *handled,
-        };
-        let injected = self.inject_latency().await;
-        match tokio::fs::metadata(&path).await {
-            Ok(metadata) if metadata.is_file() => {
-                // A HEAD transfers no body: the object size is only advertised.
-                let response = Response::builder()
-                    .status(StatusCode::OK)
-                    .header(header::CONTENT_LENGTH, metadata.len())
-                    .header(header::ETAG, metadata_tag(&metadata))
-                    .body(full(Bytes::new()))
-                    .expect("valid response");
-                Handled {
-                    response,
-                    body_bytes: 0,
-                    content_length: metadata.len(),
-                    injected,
-                    accounted: None,
-                    stats_key: key,
-                    kind_override: None,
-                    deleted_objects: 0,
-                }
-            }
-            _ => {
-                let mut handled = error_handled(StatusCode::NOT_FOUND, "NoSuchKey", "no such key");
-                handled.injected = injected;
-                handled
-            }
-        }
-    }
-
     /// The latency every object request pays, as a real store's round trip does. The
     /// wait is returned so the statistics can report it apart from processing time.
     async fn inject_latency(&self) -> std::time::Duration {
@@ -1239,130 +1267,13 @@ impl Server {
         started.elapsed()
     }
 
-    async fn list_objects(&self, request_path: &str, query: &str) -> Handled {
-        let Some(bucket) = request_path.trim_start_matches('/').split('/').next() else {
-            return error_handled(
-                StatusCode::BAD_REQUEST,
-                "InvalidRequest",
-                "expected /<bucket>",
-            );
-        };
-        if bucket != self.config.bucket {
-            return error_handled(StatusCode::NOT_FOUND, "NoSuchBucket", "unknown bucket");
-        }
-        let injected = self.inject_latency().await;
-        let params = parse_query(query);
-        let prefix = params.get("prefix").cloned().unwrap_or_default();
-        // A listing is paged, as S3's is: a caller that asks for more than one page
-        // gets a continuation token and asks again, so a run with many objects is not
-        // answered with one enormous response.
-        let max_keys = params
-            .get("max-keys")
-            .and_then(|value| value.parse::<usize>().ok())
-            .unwrap_or(DEFAULT_MAX_KEYS)
-            .clamp(1, DEFAULT_MAX_KEYS);
-        let root = self.config.root.clone();
-        let query_prefix = prefix.clone();
-        let delimiter = params
-            .get("delimiter")
-            .filter(|value| value.as_str() == "/")
-            .cloned();
-        let group = delimiter.is_some();
-        let after = params
-            .get("continuation-token")
-            .cloned()
-            .unwrap_or_default();
-        let listed = tokio::task::spawn_blocking(move || {
-            let mut page = ListingPage {
-                prefix: &query_prefix,
-                after: &after,
-                group,
-                limit: max_keys + 1,
-                entries: Vec::new(),
-            };
-            page.visit(&root, "")?;
-            Ok::<_, std::io::Error>(page.entries)
-        })
-        .await;
-        let mut entries = match listed {
-            Ok(Ok(entries)) => entries,
-            Ok(Err(error)) => return io_error_handled(&error),
-            Err(error) => return io_error_handled(&std::io::Error::other(error)),
-        };
-        let truncated = entries.len() > max_keys;
-        entries.truncate(max_keys);
-        let next_token = entries.last().map(Listed::key);
-        let mut body = String::from(
-            r#"<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">"#,
-        );
-        body.push_str(&format!(
-            "<Name>{}</Name><Prefix>{}</Prefix><KeyCount>{}</KeyCount><MaxKeys>{max_keys}</MaxKeys>\
-             <IsTruncated>{truncated}</IsTruncated>",
-            self.config.bucket,
-            escape(&prefix),
-            entries.len()
-        ));
-        if group {
-            body.push_str("<Delimiter>/</Delimiter>");
-        }
-        if truncated {
-            if let Some(token) = next_token {
-                body.push_str(&format!(
-                    "<NextContinuationToken>{}</NextContinuationToken>",
-                    escape(token)
-                ));
-            }
-        }
-        for entry in entries {
-            match entry {
-                Listed::Object { key, metadata } => {
-                    let modified = metadata
-                        .modified()
-                        .ok()
-                        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                        .unwrap_or_default();
-                    body.push_str(&format!(
-                        "<Contents><Key>{}</Key><Size>{}</Size><LastModified>{}</LastModified>\
-                         <ETag>{}</ETag><StorageClass>STANDARD</StorageClass></Contents>",
-                        escape(&key),
-                        metadata.len(),
-                        iso8601(modified),
-                        escape(&metadata_tag(&metadata)),
-                    ));
-                }
-                Listed::Prefix(prefix) => body.push_str(&format!(
-                    "<CommonPrefixes><Prefix>{}</Prefix></CommonPrefixes>",
-                    escape(&prefix),
-                )),
-            }
-        }
-        body.push_str("</ListBucketResult>");
-        let length = body.len() as u64;
-        let response = Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, "application/xml")
-            .header(header::CONTENT_LENGTH, length)
-            .body(full(Bytes::from(body)))
-            .expect("valid response");
-        Handled {
-            response,
-            body_bytes: length,
-            content_length: length,
-            injected,
-            accounted: None,
-            stats_key: prefix.clone(),
-            kind_override: None,
-            deleted_objects: 0,
-        }
-    }
-
     #[allow(clippy::too_many_arguments)]
     async fn get_object(
         &self,
         request_path: &str,
-        range: Option<&str>,
+        headers: &HeaderMap,
+        params: &Params,
         started_at: fastant::Instant,
-        profile_wait: std::time::Duration,
         rate: u64,
         kind: &'static str,
         attempt: Option<String>,
@@ -1372,7 +1283,7 @@ impl Server {
             Err(handled) => return *handled,
         };
         // Native requests already run on dedicated blocking connection threads.
-        // Hyper performs the same two filesystem calls in one blocking-pool visit.
+        // Hyper performs the same filesystem calls in one blocking-pool visit.
         let open = move || {
             let file = std::fs::File::open(path).map_err(|_| {
                 Box::new(error_handled(
@@ -1388,7 +1299,8 @@ impl Server {
                     "metadata",
                 ))
             })?;
-            Ok::<_, Box<Handled>>((file, metadata))
+            let fields = metadata::load(&file).map_err(|e| Box::new(io_error_handled(&e)))?;
+            Ok::<_, Box<Handled>>((file, metadata, fields))
         };
         #[cfg(feature = "hyper")]
         let opened = match tokio::task::spawn_blocking(open).await {
@@ -1399,7 +1311,7 @@ impl Server {
         };
         #[cfg(not(feature = "hyper"))]
         let opened = open();
-        let (file, metadata) = match opened {
+        let (file, metadata, fields) = match opened {
             Ok(pair) => pair,
             Err(error) => return *error,
         };
@@ -1407,15 +1319,30 @@ impl Server {
             return error_handled(StatusCode::NOT_FOUND, "NoSuchKey", "no such key");
         }
         let length = metadata.len();
-        let injected_started = fastant::Instant::now();
-        if self.config.faults.delay_ms > 0 {
-            tokio::time::sleep(std::time::Duration::from_millis(
-                self.config.faults.delay_ms,
-            ))
-            .await;
+        let delay_injected = self.inject_latency().await;
+        let tag = metadata_tag(&metadata);
+        let modified = metadata::modified(&metadata);
+        let date = httpdate::fmt_http_date(std::time::UNIX_EPOCH + modified);
+        if let Some(status) = metadata::read_condition(headers, &tag, modified, false) {
+            let mut h = if status == StatusCode::NOT_MODIFIED {
+                Handled::plain(
+                    Response::builder()
+                        .status(status)
+                        .header(header::ETAG, tag)
+                        .header(header::LAST_MODIFIED, date)
+                        .body(full(Bytes::new()))
+                        .unwrap(),
+                    0,
+                    0,
+                )
+            } else {
+                precondition_failed()
+            };
+            h.stats_key = key;
+            h.injected = delay_injected;
+            return h;
         }
-        let delay_injected = injected_started.elapsed();
-
+        let range = header_str(headers, "range");
         let (start_byte, end_byte, status) = match range {
             None => (0, length, StatusCode::OK),
             Some(value) => match parse_range(value, length) {
@@ -1442,7 +1369,11 @@ impl Server {
             .status(status)
             .header(header::CONTENT_LENGTH, body_len)
             .header(header::ACCEPT_RANGES, "bytes")
-            .header(header::ETAG, metadata_tag(&metadata));
+            .header(header::ETAG, tag)
+            .header(header::LAST_MODIFIED, date);
+        if let Err(h) = metadata::apply(builder.headers_mut().unwrap(), fields, params) {
+            return *h;
+        }
         if status == StatusCode::PARTIAL_CONTENT {
             builder = builder.header(
                 header::CONTENT_RANGE,
@@ -1452,6 +1383,12 @@ impl Server {
                     end_byte.saturating_sub(1)
                 ),
             );
+        }
+        if kind == "head" {
+            let mut h = Handled::plain(builder.body(full(Bytes::new())).unwrap(), 0, body_len);
+            h.stats_key = key;
+            h.injected = delay_injected;
+            return h;
         }
         // Stream the body instead of buffering it: a whole-object GET of a large file
         // must not be allocated in memory. The rate limit paces the chunks as they go,
@@ -1465,7 +1402,7 @@ impl Server {
             attempt,
             body_len,
             started_at,
-            delay_injected + profile_wait,
+            delay_injected,
         );
         let body = ResBody::File(FileResponse {
             file,
@@ -1485,6 +1422,34 @@ impl Server {
             kind_override: None,
             deleted_objects: 0,
         }
+    }
+}
+
+fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name)?.to_str().ok()
+}
+
+fn precondition_failed() -> Handled {
+    error_handled(
+        StatusCode::PRECONDITION_FAILED,
+        "PreconditionFailed",
+        "the condition did not match",
+    )
+}
+
+fn check_destination(path: &std::path::Path, headers: &HeaderMap) -> Result<(), Box<Handled>> {
+    let create = header_str(headers, "if-none-match");
+    if create.is_some_and(|v| v.trim() != "*") {
+        return Err(Box::new(error_handled(
+            StatusCode::BAD_REQUEST,
+            "InvalidRequest",
+            "If-None-Match supports only *",
+        )));
+    }
+    match metadata::may_replace(path, header_str(headers, "if-match"), create.is_some()) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(Box::new(precondition_failed())),
+        Err(e) => Err(Box::new(io_error_handled(&e))),
     }
 }
 
@@ -1579,99 +1544,6 @@ async fn finish_file(file: &mut tokio::fs::File) -> std::io::Result<std::fs::Met
 /// How many keys one page of a listing holds, as S3's default is.
 pub const DEFAULT_MAX_KEYS: usize = 1000;
 
-/// One object as a listing reports it.
-enum Listed {
-    Object {
-        key: String,
-        metadata: std::fs::Metadata,
-    },
-    Prefix(String),
-}
-
-impl Listed {
-    fn key(&self) -> &str {
-        match self {
-            Self::Object { key, .. } | Self::Prefix(key) => key,
-        }
-    }
-}
-
-struct ListingPage<'a> {
-    prefix: &'a str,
-    after: &'a str,
-    group: bool,
-    limit: usize,
-    entries: Vec<Listed>,
-}
-
-impl ListingPage<'_> {
-    /// Walk a page in key order and prune directories covered by the continuation
-    /// token. Only the entries that can appear in this page need a metadata lookup.
-    fn visit(&mut self, dir: &std::path::Path, parent: &str) -> std::io::Result<()> {
-        let mut children = Vec::new();
-        let entries = match std::fs::read_dir(dir) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error),
-        };
-        for entry in entries {
-            let entry = entry?;
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else {
-                continue;
-            };
-            if name.starts_with(".tmp-") || name.starts_with(".multipart-") || name == ".snapshots"
-            {
-                continue;
-            }
-            let kind = entry.file_type()?;
-            if kind.is_dir() {
-                let key = format!("{parent}{name}/");
-                let in_prefix = key.starts_with(self.prefix) || self.prefix.starts_with(&key);
-                let past_token = key.as_str() > self.after || self.after.starts_with(&key);
-                if in_prefix && past_token {
-                    children.push((key, entry, true));
-                }
-            } else if kind.is_file() {
-                let key = format!("{parent}{name}");
-                if key.starts_with(self.prefix) && key.as_str() > self.after {
-                    children.push((key, entry, false));
-                }
-            }
-        }
-        children.sort_unstable_by(|left, right| left.0.cmp(&right.0));
-        for (key, entry, directory) in children {
-            if self.entries.len() == self.limit {
-                break;
-            }
-            if directory {
-                if self.group && key.len() > self.prefix.len() && key.starts_with(self.prefix) {
-                    if key.as_str() > self.after && tree_has_object(&entry.path())? {
-                        self.entries.push(Listed::Prefix(key));
-                    }
-                } else {
-                    self.visit(&entry.path(), &key)?;
-                }
-            } else if let Ok(metadata) = entry.metadata() {
-                self.entries.push(Listed::Object { key, metadata });
-            }
-        }
-        Ok(())
-    }
-}
-
-fn tree_has_object(dir: &std::path::Path) -> std::io::Result<bool> {
-    let mut page = ListingPage {
-        prefix: "",
-        after: "",
-        group: false,
-        limit: 1,
-        entries: Vec::new(),
-    };
-    page.visit(dir, "")?;
-    Ok(!page.entries.is_empty())
-}
-
 /// `2006-01-02T15:04:05.000Z`, the form a listing uses for `LastModified`.
 fn iso8601(since_epoch: std::time::Duration) -> String {
     let total = since_epoch.as_secs();
@@ -1719,7 +1591,9 @@ fn clear_abandoned(root: &std::path::Path) {
             if name == snapshot::DIRECTORY {
                 continue;
             }
-            if name.ends_with(".claimed") || name.ends_with(".claimed.parts") {
+            if name.starts_with(".multipart-")
+                && (name.ends_with(".claimed") || name.ends_with(".claimed.parts"))
+            {
                 let _ = std::fs::remove_dir_all(&path);
             } else if !name.starts_with(".multipart-") {
                 clear_abandoned(&path);
@@ -1735,7 +1609,10 @@ fn clear_abandoned(root: &std::path::Path) {
 /// Where the parts of an upload live: beside the object, hidden from listings.
 fn staging_root(path: &std::path::Path, upload_id: &str) -> PathBuf {
     let parent = path.parent().unwrap_or_else(|| std::path::Path::new(""));
-    parent.join(format!(".multipart-{upload_id}"))
+    // Bind a multipart ID to its destination, even for keys in the same directory.
+    let name = path.file_name().expect("validated key").as_encoded_bytes();
+    let hash = hashcrew::xxhash::xxh3_128(name);
+    parent.join(format!(".multipart-{hash:032x}-{upload_id}"))
 }
 
 /// An identifier no other upload will pick.
@@ -1751,7 +1628,7 @@ fn cache_report(root: PathBuf, prefix: &str, evict: bool) -> std::io::Result<ser
     let mut page = ListingPage {
         prefix,
         after: "",
-        group: false,
+        delimiter: "",
         limit: usize::MAX,
         entries: Vec::new(),
     };
@@ -1788,6 +1665,19 @@ fn cache_report(root: PathBuf, prefix: &str, evict: bool) -> std::io::Result<ser
     }))
 }
 
+fn xml_response(body: String, key: String, injected: std::time::Duration) -> Handled {
+    let length = body.len() as u64;
+    let response = Response::builder()
+        .header(header::CONTENT_TYPE, "application/xml")
+        .header(header::CONTENT_LENGTH, length)
+        .body(full(Bytes::from(body)))
+        .unwrap();
+    let mut h = Handled::plain(response, length, length);
+    h.stats_key = key;
+    h.injected = injected;
+    h
+}
+
 fn json_response(body: Vec<u8>) -> Handled {
     let length = body.len() as u64;
     let response = Response::builder()
@@ -1800,8 +1690,11 @@ fn json_response(body: Vec<u8>) -> Handled {
 }
 
 fn valid_object_key(key: &str) -> bool {
-    key.split('/')
-        .all(|part| !matches!(part, "" | "." | ".." | snapshot::DIRECTORY))
+    key.split('/').all(|part| {
+        !matches!(part, "" | "." | ".." | snapshot::DIRECTORY)
+            && !part.starts_with(".tmp-")
+            && !part.starts_with(".multipart-")
+    })
 }
 
 /// Reads a whole request body, which for a completion is a short list of parts.
@@ -1824,56 +1717,44 @@ async fn collect_body(mut body: ReqBody) -> Result<Vec<u8>, Box<Handled>> {
     Ok(collected)
 }
 
-/// The keys a batch delete names, in the order it names them.
-fn keys_in_delete(body: &[u8]) -> Vec<String> {
-    let text = String::from_utf8_lossy(body);
-    let mut keys = Vec::new();
-    let mut rest = text.as_ref();
-    while let Some(start) = rest.find("<Key>") {
-        rest = &rest[start + "<Key>".len()..];
-        let Some(end) = rest.find("</Key>") else {
-            break;
-        };
-        let key = percent_decode(rest[..end].trim());
-        if !key.is_empty() {
-            keys.push(key);
-        }
-        rest = &rest[end..];
-    }
-    keys
+// XML text is entity-escaped. In particular a Key is never URL-decoded
+// here and OpenDAL serializes the quotes in part ETags as &quot;.
+#[derive(serde::Deserialize)]
+enum DeleteRequest {
+    Delete {
+        #[serde(rename = "Quiet", default)]
+        quiet: bool,
+        #[serde(rename = "Object")]
+        objects: Vec<DeleteTarget>,
+    },
 }
 
-/// The parts a completion lists, in order, with the tag the caller believes each has.
-/// `None` when the body is not a completion request at all.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct DeleteTarget {
+    key: String,
+    version_id: Option<String>,
+    #[serde(rename = "ETag")]
+    etag: Option<String>,
+}
+
 fn parse_completion(body: &[u8]) -> Option<Vec<(u32, String)>> {
-    let text = String::from_utf8_lossy(body);
-    if !text.contains("</CompleteMultipartUpload>") {
-        return None;
+    #[derive(serde::Deserialize)]
+    enum Completion {
+        CompleteMultipartUpload {
+            #[serde(rename = "Part")]
+            parts: Vec<Part>,
+        },
     }
-    let mut parts = Vec::new();
-    let mut rest = text.as_ref();
-    while let Some(start) = rest.find("<Part>") {
-        rest = &rest[start + "<Part>".len()..];
-        let Some(end) = rest.find("</Part>") else {
-            break;
-        };
-        let part = &rest[..end];
-        let number = text_between(part, "<PartNumber>", "</PartNumber>")
-            .and_then(|value| value.trim().parse::<u32>().ok());
-        let tag = text_between(part, "<ETag>", "</ETag>").unwrap_or_default();
-        if let Some(number) = number {
-            parts.push((number, tag.trim().to_owned()));
-        }
-        rest = &rest[end..];
+    #[derive(serde::Deserialize)]
+    struct Part {
+        #[serde(rename = "PartNumber")]
+        number: u32,
+        #[serde(rename = "ETag")]
+        etag: String,
     }
-    Some(parts)
-}
-
-/// The text between two markers, if both are there.
-fn text_between(haystack: &str, opening: &str, closing: &str) -> Option<String> {
-    let start = haystack.find(opening)? + opening.len();
-    let end = haystack[start..].find(closing)? + start;
-    Some(haystack[start..end].to_owned())
+    let Completion::CompleteMultipartUpload { parts } = quick_xml::de::from_reader(body).ok()?;
+    Some(parts.into_iter().map(|p| (p.number, p.etag)).collect())
 }
 
 /// Validates and copies each part through the same file handle. An upload that
@@ -2068,7 +1949,7 @@ fn parse_range(value: &str, length: u64) -> RangeOutcome {
         let Ok(suffix) = end.parse::<u64>() else {
             return RangeOutcome::Ignore;
         };
-        if suffix == 0 {
+        if suffix == 0 || length == 0 {
             return RangeOutcome::Unsatisfiable;
         }
         return RangeOutcome::Satisfiable(length.saturating_sub(suffix), length);
@@ -2083,7 +1964,8 @@ fn parse_range(value: &str, length: u64) -> RangeOutcome {
         length
     } else {
         match end.parse::<u64>() {
-            Ok(end) => (end + 1).min(length),
+            Ok(end) if end < start => return RangeOutcome::Unsatisfiable,
+            Ok(end) => end.saturating_add(1).min(length),
             Err(_) => return RangeOutcome::Ignore,
         }
     };
@@ -2114,6 +1996,8 @@ fn escape(value: &str) -> String {
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
+        // XML normalizes literal carriage returns to line feeds before parsing.
+        .replace('\r', "&#xD;")
 }
 
 fn error_handled(status: StatusCode, code: &str, message: &str) -> Handled {
@@ -2147,6 +2031,7 @@ fn io_error_handled(error: &std::io::Error) -> Handled {
 }
 
 fn error_response(status: StatusCode, code: &str, message: &str) -> Response<ResBody> {
+    let message = escape(message);
     let body = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>{code}</Code><Message>{message}</Message></Error>"
     );
@@ -2578,6 +2463,35 @@ mod serve_tests {
     }
 
     #[tokio::test]
+    async fn same_key_copy_and_conditional_put_have_one_winner() {
+        let dir = tempfile::tempdir().unwrap();
+        let (endpoint, _) = start(dir.path(), ReadFaults::default()).await;
+        let path = "/goose/race/item";
+        // Give the small PUT a chance to publish while the copy is moving data.
+        let original = vec![42; 4 * 1024 * 1024];
+        for _ in 0..4 {
+            write_file(dir.path(), "race/item", &original).await;
+            let head = request(&endpoint, "HEAD", path, &[]).await;
+            let tag = head.headers["etag"].as_str();
+            let copy_headers = [
+                ("x-amz-copy-source", "/goose/race%2Fitem"),
+                ("x-amz-copy-source-if-match", tag),
+            ];
+            let put_headers = [("If-Match", tag)];
+            let (copy, put) = tokio::join!(
+                request(&endpoint, "PUT", path, &copy_headers),
+                request_with_body(&endpoint, "PUT", path, &put_headers, b"new"),
+            );
+            let stored = std::fs::read(dir.path().join("race/item")).unwrap();
+            match (copy.status, put.status) {
+                (200, 412) => assert!(stored == original),
+                (412, 200) => assert_eq!(stored, b"new"),
+                statuses => panic!("both requests used the same ETag, saw {statuses:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn a_streamed_body_is_accounted_when_it_finishes() {
         let dir = tempfile::tempdir().unwrap();
         // 512 KiB at 512 KiB/s: the pacing is about one second and the transfer is real.
@@ -2689,6 +2603,62 @@ mod serve_tests {
     }
 
     #[tokio::test]
+    async fn v2_pagination_preserves_carriage_returns() {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "PascalCase")]
+        struct Page {
+            contents: Vec<Object>,
+            is_truncated: bool,
+            continuation_token: Option<String>,
+            next_continuation_token: Option<String>,
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "PascalCase")]
+        struct Object {
+            key: String,
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let keys = ["a\rb", "a\rc"];
+        for key in keys {
+            write_file(dir.path(), key, b"data").await;
+        }
+        let (endpoint, _) = start(dir.path(), ReadFaults::default()).await;
+        for encoding in ["", "&encoding-type=url"] {
+            let mut token: Option<String> = None;
+            for (i, key) in keys.iter().enumerate() {
+                let mut path = format!("/goose?list-type=2&max-keys=1{encoding}");
+                if let Some(value) = &token {
+                    path.push_str("&continuation-token=");
+                    path.push_str(&value.replace('\r', "%0D"));
+                }
+                let reply = request(&endpoint, "GET", &path, &[]).await;
+                assert_eq!(reply.status, 200);
+                assert!(
+                    !reply.body.contains(&b'\r'),
+                    "XML normalizes literal CR to LF"
+                );
+                let page: Page = quick_xml::de::from_reader(reply.body.as_slice()).unwrap();
+                assert_eq!(page.continuation_token, token);
+                assert_eq!(page.contents.len(), 1);
+                let expected = if encoding.is_empty() {
+                    key.to_string()
+                } else {
+                    key.replace('\r', "%0D")
+                };
+                assert_eq!(page.contents[0].key, expected);
+                let more = i + 1 < keys.len();
+                assert_eq!(page.is_truncated, more);
+                assert_eq!(
+                    page.next_continuation_token.as_deref(),
+                    more.then_some(*key)
+                );
+                token = page.next_continuation_token;
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn a_batch_delete_removes_every_named_key() {
         let dir = tempfile::tempdir().unwrap();
         let (endpoint, stats) = start(dir.path(), ReadFaults::default()).await;
@@ -2751,6 +2721,49 @@ mod serve_tests {
     }
 
     #[tokio::test]
+    async fn upload_part_copy_rejects_ranges_past_the_source() {
+        let dir = tempfile::tempdir().unwrap();
+        write_file(dir.path(), "source", b"abcdef").await;
+        write_file(dir.path(), "empty", b"").await;
+        let (endpoint, _) = start(dir.path(), ReadFaults::default()).await;
+        let upload = initiate(&endpoint, "dest").await;
+        let path = format!("/goose/dest?uploadId={upload}&partNumber=1");
+        let part = staging_root(&dir.path().join("dest"), &upload).join("parts/00001");
+        for (source, range) in [
+            ("/goose/source", "bytes=3-9"),
+            ("/goose/source", "bytes=3-6"),
+            ("/goose/source", "bytes=4-3"),
+            ("/goose/empty", "bytes=0-0"),
+        ] {
+            let reply = request(
+                &endpoint,
+                "PUT",
+                &path,
+                &[
+                    ("x-amz-copy-source", source),
+                    ("x-amz-copy-source-range", range),
+                ],
+            )
+            .await;
+            assert_eq!(reply.status, 416, "{source} {range}");
+            assert!(String::from_utf8_lossy(&reply.body).contains("<Code>InvalidRange</Code>"));
+            assert!(!part.exists());
+        }
+        let reply = request(
+            &endpoint,
+            "PUT",
+            &path,
+            &[
+                ("x-amz-copy-source", "/goose/source"),
+                ("x-amz-copy-source-range", "bytes=3-5"),
+            ],
+        )
+        .await;
+        assert_eq!(reply.status, 200);
+        assert_eq!(std::fs::read(part).unwrap(), b"def");
+    }
+
+    #[tokio::test]
     async fn a_multipart_upload_assembles_in_order_and_publishes_atomically() {
         let dir = tempfile::tempdir().unwrap();
         let (endpoint, stats) = start(dir.path(), ReadFaults::default()).await;
@@ -2784,6 +2797,15 @@ mod serve_tests {
         .await;
         let listing = String::from_utf8_lossy(&listed.body).into_owned();
         assert!(listing.contains("<PartNumber>3</PartNumber>"), "{listing}");
+        assert!(listing.contains(&uploaded[2].1));
+        let wrong_key = request(
+            &endpoint,
+            "GET",
+            &format!("/goose/runs/multi/other?uploadId={upload}"),
+            &[],
+        )
+        .await;
+        assert_eq!(wrong_key.status, 404);
         assert_eq!(
             request(&endpoint, "GET", "/goose/runs/multi/data.parquet", &[])
                 .await
@@ -3287,6 +3309,29 @@ mod serve_tests {
         assert!(rest.starts_with("HTTP/1.1 200 "), "{rest}");
         assert!(rest.contains("HTTP/1.1 206 "), "{rest}");
         assert!(rest.ends_with("\r\n\r\n2345"), "{rest}");
+    }
+
+    #[tokio::test]
+    async fn both_attempt_headers_share_a_label_and_s1_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        write_file(dir.path(), "obj", b"data").await;
+        let (endpoint, stats) = start(dir.path(), ReadFaults::default()).await;
+        for headers in [
+            vec![("x-goose-attempt", "run")],
+            vec![("x-s1-attempt", "run")],
+            vec![("x-goose-attempt", "ignored"), ("x-s1-attempt", "run")],
+        ] {
+            assert_eq!(
+                request(&endpoint, "GET", "/goose/obj", &headers)
+                    .await
+                    .status,
+                200
+            );
+        }
+        let snapshot = stats.snapshot(None);
+        assert_eq!(snapshot["by_attempt"]["run"]["requests"], 3);
+        assert_eq!(snapshot["by_attempt"]["run"]["body_bytes"], 12);
+        assert!(snapshot["by_attempt"].get("ignored").is_none());
     }
 
     #[tokio::test]
